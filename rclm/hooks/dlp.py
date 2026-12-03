@@ -515,7 +515,13 @@ def redact_high_confidence_value(value: object) -> object | None:
 
 
 def redact_json_payload(payload: str, cwd: str) -> str:
-    """Redact every known env value from a serialized record payload."""
+    """Redact every known env value and self-identifying token from a serialized record.
+
+    Env values are only known when they live in a workspace .env file. A token the
+    agent writes into git config, a shell profile, or source code usually doesn't,
+    so prefix-identified credentials are also replaced before upload. Labels match
+    the server's secret-write classification (server/tool_call_stats.py).
+    """
     secrets = _load_secrets(cwd)
     scrub_set = _build_scrub_set(secrets)
     for value, placeholder in scrub_set:
@@ -523,7 +529,50 @@ def redact_json_payload(payload: str, cwd: str) -> str:
         encoded_value = json.dumps(value)[1:-1]
         encoded_placeholder = json.dumps(placeholder)[1:-1]
         payload = payload.replace(encoded_value, encoded_placeholder)
-    return _scrub(payload, [])
+    return _scrub_prefixed_tokens(_scrub(payload, []))
+
+
+# Ordered: the specific GitHub/Stripe/Anthropic shapes run before the generic sk- key.
+# Bodies exclude quotes and backslashes, so matches never cross a JSON string boundary.
+_PREFIXED_TOKENS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL
+        ),
+        "[REDACTED:PRIVATE_KEY]",
+    ),
+    (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED:AWS_ACCESS_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{30,}"), "[REDACTED:GITHUB_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{22,}"), "[REDACTED:GITHUB_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9_])glpat-[A-Za-z0-9_-]{20,}"), "[REDACTED:GITLAB_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9_])xox[abprs]-[A-Za-z0-9-]{10,}"), "[REDACTED:SLACK_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9_])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"), "[REDACTED:STRIPE_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{32,}"), "[REDACTED:API_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}"), "[REDACTED:GOOGLE_API_KEY]"),
+    (
+        re.compile(r"(?<![A-Za-z0-9_])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),
+        "[REDACTED:SENDGRID_KEY]",
+    ),
+    (re.compile(r"(?<![A-Za-z0-9_])crsr_[A-Za-z0-9]{20,}"), "[REDACTED:CURSOR_KEY]"),
+)
+# scheme://user:password@host -- keep scheme, user and host so the record stays readable.
+# Brackets are excluded from the user part so an earlier "[REDACTED:X]@" is not re-split.
+_URL_PASSWORD = re.compile(
+    r"([a-z][a-z0-9+.-]*://[^/\s:@\[\]\"\\]+:)([^@\s/\"\\]+)(@)", re.IGNORECASE
+)
+
+
+def _scrub_prefixed_tokens(text: str) -> str:
+    for pattern, placeholder in _PREFIXED_TOKENS:
+        text = pattern.sub(placeholder, text)
+    return _URL_PASSWORD.sub(
+        lambda m: (
+            m.group(0)
+            if m.group(2).startswith("[REDACTED")
+            else f"{m.group(1)}[REDACTED:URL_PASSWORD]{m.group(3)}"
+        ),
+        text,
+    )
 
 
 def reconcile_captured_tool_results(tool_calls: list[object], events: list[dict]) -> None:

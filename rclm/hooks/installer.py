@@ -176,6 +176,18 @@ _CURSOR_HOOKS_TO_INJECT: dict[str, list[dict]] = {
     "preCompact": [{"command": "rclm-cursor-hooks preCompact"}],
 }
 
+# Cursor fails open by default: a crashed, slow, or silent hook lets the action
+# through (https://cursor.com/docs/agent/hooks, "failClosed"). The shell gate
+# carries the egress guard, so it blocks on failure unless the user opts out
+# with --fail-open. Other events enforce nothing, and blocking them on failure
+# would only add lockout risk. The handler must therefore always print an
+# explicit permission for these events -- "no output" also counts as failure.
+CURSOR_FAIL_CLOSED_EVENTS = frozenset({"beforeShellExecution"})
+# Generous so a cold Python start is never mistaken for a failure.
+_CURSOR_FAIL_CLOSED_TIMEOUT_S = 30
+# Keys rclm owns on its own Cursor hook entries; synced on every install.
+_CURSOR_OWNED_KEYS = ("command", "failClosed", "timeout")
+
 # Antigravity hooks.json format: {"<hook-name>": {"<EventName>": [entries]}} --
 # keyed by an arbitrary hook name we choose, not by event name (unlike Claude/
 # Codex/Gemini). Stop provides capture. PreToolUse is retained for the verified
@@ -376,6 +388,24 @@ Subsequent installs without --api-key reuse the saved config.""",
         action=argparse.BooleanOptionalAction,
         default=None,
         help=("Data Loss Prevention for env-file secrets. On by default; pass --no-dlp to disable"),
+    )
+    fail_mode = parser.add_mutually_exclusive_group()
+    fail_mode.add_argument(
+        "--fail-open",
+        dest="fail_closed",
+        action="store_false",
+        default=None,
+        help=(
+            "Cursor only: let shell commands run if the rclm shell hook crashes or times out. "
+            "By default a failed hook blocks the command (failClosed)"
+        ),
+    )
+    fail_mode.add_argument(
+        "--fail-closed",
+        dest="fail_closed",
+        action="store_true",
+        default=None,
+        help="Cursor only: restore the default of blocking shell commands when the hook fails",
     )
     parser.add_argument(
         "--brevity",
@@ -653,8 +683,15 @@ def _merge_cursor_hooks(data: dict, hooks_to_inject: dict) -> dict:
             ]
 
             if rclm_indices:
-                # Update the first one
-                existing_entries[rclm_indices[0]]["command"] = new_command
+                # Update the first one, including dropping failClosed/timeout
+                # when a --fail-open reinstall no longer sets them.
+                existing = existing_entries[rclm_indices[0]]
+                for key in _CURSOR_OWNED_KEYS:
+                    if key in new_hook:
+                        existing[key] = new_hook[key]
+                    else:
+                        existing.pop(key, None)
+                existing["command"] = new_command
                 # Remove any duplicates
                 for idx in reversed(rclm_indices[1:]):
                     existing_entries.pop(idx)
@@ -909,13 +946,26 @@ def _install_codex(use_global: bool, statusline_enabled: bool = True) -> None:
         _apply_codex_statusline(config_path)
 
 
-def _install_cursor(use_global: bool) -> None:
+def _cursor_hooks_with_failure_mode(hooks: dict, fail_closed: bool) -> dict:
+    """Return a copy of Cursor hooks with failClosed/timeout set on the gated events."""
+    result = copy.deepcopy(hooks)
+    if not fail_closed:
+        return result
+    for event_name in CURSOR_FAIL_CLOSED_EVENTS:
+        for hook in result.get(event_name, []):
+            hook["failClosed"] = True
+            hook["timeout"] = _CURSOR_FAIL_CLOSED_TIMEOUT_S
+    return result
+
+
+def _install_cursor(use_global: bool, *, fail_closed: bool = True) -> None:
     path = Path.home() / ".cursor" / "hooks.json" if use_global else Path(".cursor") / "hooks.json"
     path.parent.mkdir(parents=True, exist_ok=True)
 
     binary = _resolve_binary("rclm-cursor-hooks")
-    hooks = _with_absolute_binary(
-        _CURSOR_HOOKS_TO_INJECT, "rclm-cursor-hooks", binary, is_cursor=True
+    hooks = _cursor_hooks_with_failure_mode(
+        _with_absolute_binary(_CURSOR_HOOKS_TO_INJECT, "rclm-cursor-hooks", binary, is_cursor=True),
+        fail_closed,
     )
 
     data = _load_json(path)
@@ -1108,6 +1158,11 @@ def main() -> None:
         and args.dlp is False
     ):
         print("DLP is required by your organization (local --no-dlp overridden at runtime).")
+    cursor_fail_closed = (
+        args.fail_closed
+        if args.fail_closed is not None
+        else bool(saved.get("cursor_fail_closed", True))
+    )
     brevity_enabled = args.brevity or saved.get("brevity", False)
     loop_breaker_enabled = (
         args.loop_breaker if args.loop_breaker is not None else saved.get("loop_breaker", True)
@@ -1155,6 +1210,7 @@ def main() -> None:
             "dedupe": dedupe_enabled,
         },
         "dlp": dlp_enabled,
+        "cursor_fail_closed": cursor_fail_closed,
         "brevity": brevity_enabled,
         "loop_breaker": loop_breaker_enabled,
         "read_cache": read_cache_enabled,
@@ -1215,7 +1271,7 @@ def main() -> None:
             elif provider == "codex":
                 _install_codex(use_global, statusline_enabled=statusline_enabled)
             elif provider == "cursor":
-                _install_cursor(use_global)
+                _install_cursor(use_global, fail_closed=cursor_fail_closed)
             elif provider == "openclaw":
                 _install_openclaw(use_global)
             elif provider == "antigravity":
@@ -1235,6 +1291,10 @@ def main() -> None:
                 f"Warning: MCP install failed ({exc}). Hooks were installed.",
                 file=sys.stderr,
             )
+
+    from rclm.git_worker import provision
+
+    provision()
 
     # Best-effort coverage check-in (always on --repair; otherwise when device exists).
     try:

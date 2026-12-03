@@ -292,6 +292,8 @@ def test_codex_transcript_parses_messages_tools_and_diffs(tmp_path):
             "role": "assistant",
             "content": "Looking now.",
             "timestamp": "2026-03-30T12:00:02Z",
+            "model": "gpt-5.4",
+            "model_source": "transcript",
         },
     ]
     assert len(data.tool_calls) == 2
@@ -565,6 +567,11 @@ def test_codex_transcript_parses_patch_apply_end_diffs(tmp_path):
     assert data.file_diffs[1].after == "first\nsecond"
     assert data.file_diffs[2].before == "old"
     assert data.file_diffs[2].after is None
+    assert [(edit.path, edit.before, edit.after) for _, edit in data.applied_edits] == [
+        ("/repo/existing.py", "keep\nold", "keep\nnew"),
+        ("/repo/new.py", None, "first\nsecond"),
+        ("/repo/old.py", "old", None),
+    ]
 
 
 def test_codex_transcript_parses_model_and_cumulative_usage_with_reset(tmp_path):

@@ -3,6 +3,31 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [v0.1.38] — 2026-12-03
+
+### Added
+
+- Added hook run logging and device check-in summaries for completions, errors, unfinished runs, and the last success and failure times. Logs are cleared after the server accepts the summary.
+- Captured per-turn model metadata from Claude Code and Codex transcripts and from Cursor's selected model. Cursor reports `models_used` and flags sessions that have tool activity without prompt hooks.
+- Captured Cursor subagent transcripts as child sessions with parent links and subagent model metadata.
+- Added a scheduled worker that matches observed agent edits to Git commits and uploads the links after the server acknowledges the session.
+- Added opt-in live CLI hook tests for lifecycle events, session ingest, and DLP, including GitHub Copilot CLI resume coverage.
+
+### Changed
+
+- Queue eligible hook sessions for background retry after upload retries are exhausted, and retry request timeouts.
+
+### Fixed
+
+- Capture GitHub Copilot CLI tool output from `PostToolUse.tool_result` alongside VS Code's `tool_response` format.
+
+### Security
+
+- Cursor's shell hook blocks commands by default if the egress check crashes or times out. The 30-second timeout and fail-closed mode apply to the shell hook. `--fail-open` persists across reinstalls, and `--fail-closed` restores the default.
+- Upload-time DLP redacts recognizable API tokens, private keys, and URL passwords even when they are absent from workspace `.env` files.
+
+---
+
 ## [v0.1.37] — 2026-11-18
 
 ### Added

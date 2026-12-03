@@ -17,7 +17,6 @@ import os
 import shlex
 import sys
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,6 +33,7 @@ from rclm.hooks import (
     dedupe,
     dlp,
     egress_guard,
+    hook_health,
     image_eviction,
     image_lifecycle,
     read_cache,
@@ -50,7 +50,7 @@ from rclm.hooks._analytics import (
     mechanism_saving_event,
     merge_mechanism_savings,
 )
-from rclm.hooks.capture_metadata import native_metadata
+from rclm.hooks.capture_metadata import child_session_id, native_metadata
 from rclm.hooks.compress import maybe_compress
 from rclm.hooks.handoff_advisor import thresholds_from_config
 from rclm.hooks.loop_breaker import analyze as analyze_loop
@@ -469,6 +469,8 @@ def _reset_context_state_after_compaction(state_id: str, payload: dict) -> None:
 
 
 def _handle_post_tool_use(session_id: str, payload: dict) -> None:
+    from rclm.hooks.git_capture import capture_tool
+
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {})
     tool_response = payload.get("tool_response")
@@ -481,6 +483,11 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
     policy = _config.effective_hook_policy(cfg, provider="claude")
     cwd = _resolve_cwd(session_id, payload)
     state_id = _context_state_id(session_id, payload)
+    agent = payload.get("agent_id")
+    evidence_session = (
+        child_session_id(session_id, agent) if isinstance(agent, str) and agent else session_id
+    )
+    capture_tool(evidence_session, cwd, tool_name, tool_input, tool_response)
     try:
         _reset_context_state_after_compaction(state_id, payload)
     except Exception:
@@ -1479,18 +1486,9 @@ def _handle_stop(
     # _handle_session_end, on the host's actual final session-end event.
 
 
-_SUBAGENT_NAMESPACE = uuid.UUID("6ba7b811-9dad-11d1-80b4-00c04fd430c8")
 _SUBAGENT_TRANSCRIPT_RETRY_ATTEMPTS = 5
 _SUBAGENT_TRANSCRIPT_RETRY_DELAY_S = 0.15
-
-
-def _child_session_id(parent_session_id: str, agent_id: str) -> str:
-    return str(
-        uuid.uuid5(
-            _SUBAGENT_NAMESPACE,
-            f"urn:reclaimllm:{parent_session_id}:subagent:{agent_id}",
-        )
-    )
+_child_session_id = child_session_id
 
 
 def _subagents_dir_from_transcript(transcript_path: str | None) -> Path | None:
@@ -1730,7 +1728,8 @@ def main() -> None:
     session_id = payload.get("session_id", "unknown")
 
     try:
-        handler(session_id, payload)
+        with hook_health.track("claude", event_name):
+            handler(session_id, payload)
     except Exception:
         logger.exception(
             "rclm-claude-hooks: unhandled error in handler for event %s",

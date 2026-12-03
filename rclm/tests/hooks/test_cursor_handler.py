@@ -77,6 +77,42 @@ def test_before_shell_execution(monkeypatch, tmp_path):
     assert events[0]["tool_input"] == {"command": "ls -la"}
 
 
+def test_before_shell_execution_always_prints_allow(monkeypatch, tmp_path, capsys):
+    """Installed with failClosed: no output would block every command."""
+    monkeypatch.setattr(session_store, "_SESSIONS_DIR", tmp_path / "sessions")
+
+    _run_handler("beforeShellExecution", {"conversation_id": "c", "command": "ls"}, monkeypatch)
+
+    assert json.loads(capsys.readouterr().out) == {"permission": "allow"}
+
+
+def test_before_shell_execution_allows_when_capture_fails(monkeypatch, tmp_path, capsys):
+    def _broken(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session_store, "append_event", _broken)
+
+    _run_handler("beforeShellExecution", {"conversation_id": "c", "command": "ls"}, monkeypatch)
+
+    assert json.loads(capsys.readouterr().out) == {"permission": "allow"}
+
+
+def test_before_shell_execution_prints_nothing_when_guard_crashes(monkeypatch, tmp_path, capsys):
+    """A crashing guard must stay silent so failClosed blocks the command."""
+    from rclm.hooks import egress_guard
+
+    monkeypatch.setattr(session_store, "_SESSIONS_DIR", tmp_path / "sessions")
+
+    def _crash(*_args, **_kwargs):
+        raise RuntimeError("guard broke")
+
+    monkeypatch.setattr(egress_guard, "check_tool_egress", _crash)
+
+    _run_handler("beforeShellExecution", {"conversation_id": "c", "command": "ls"}, monkeypatch)
+
+    assert capsys.readouterr().out == ""
+
+
 def test_after_file_edit(monkeypatch, tmp_path):
     monkeypatch.setattr(session_store, "_SESSIONS_DIR", tmp_path / "sessions")
 

@@ -8,13 +8,15 @@ import json
 import logging
 import os
 import sys
+import time
+import uuid
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
 import aiohttp
 
-from rclm import _config, auth
+from rclm import _config, auth, git_commits
 from rclm._endpoints import INGEST_PATH
 from rclm._http import create_tcp_connector
 from rclm._models import (
@@ -22,7 +24,7 @@ from rclm._models import (
     ProxyRecord,
     SessionRecord,
 )
-from rclm.hooks import dlp, redaction
+from rclm.hooks import dlp, git_capture, redaction
 
 _FAILED_UPLOADS_DIR = Path.home() / ".reclaimllm" / "failed_uploads"
 
@@ -36,6 +38,7 @@ AnyRecord = ProxyRecord | SessionRecord | HookSessionRecord
 
 class UploadStatus(str, Enum):
     UPLOADED = "uploaded"
+    QUEUED = "queued"
     SKIPPED_BY_POLICY = "skipped_by_policy"
     QUARANTINED = "quarantined"
     WITHHELD_BY_DLP = "withheld_by_dlp"
@@ -56,7 +59,7 @@ class UploadOutcome:
     @property
     def cleanup_safe(self) -> bool:
         """Whether the source can be removed without losing the only recoverable copy."""
-        return self.successful or self.status is UploadStatus.QUARANTINED
+        return self.successful or self.status in {UploadStatus.QUARANTINED, UploadStatus.QUEUED}
 
 
 def _to_json(record: AnyRecord) -> str:
@@ -88,7 +91,10 @@ async def upload(
     """
     cfg = _config.load()
     redaction_settings = redaction.load_settings(cfg)
+    creds = _config.resolve_credentials(cfg)
     if redaction.should_skip_record(record, redaction_settings):
+        if isinstance(record, HookSessionRecord):
+            git_capture.ingest_outcome(record.session_id, creds)
         logger.info("rclm upload skipped by local redaction folder filters")
         return UploadOutcome(UploadStatus.SKIPPED_BY_POLICY)
 
@@ -99,6 +105,8 @@ async def upload(
             dlp_enabled=_config.dlp_enabled(cfg),
         )
     except dlp.DLPRedactionError as exc:
+        if isinstance(record, HookSessionRecord):
+            git_capture.ingest_outcome(record.session_id, creds)
         logger.error("rclm DLP withheld an unredacted record: %s", exc)
         print(
             f"rclm: DLP withheld session {record.session_id}; no data was uploaded or quarantined",
@@ -106,7 +114,6 @@ async def upload(
         )
         return UploadOutcome(UploadStatus.WITHHELD_BY_DLP)
 
-    creds = _config.resolve_credentials(cfg)
     if creds is None:
         print(f"rclm: {auth.AUTH_REQUIRED_MESSAGE}", file=sys.stderr)
         path = _quarantine(record, payload=payload)
@@ -125,12 +132,44 @@ async def upload(
         "X-API-Key": creds.api_key,
         "X-RCLM-Device": _device.device_id(),
     }
+    upload_started = time.time()
+    scope = None
+    if isinstance(record, HookSessionRecord) and not record.is_sync:
+        candidate = git_capture.credential_scope(creds)
+        try:
+            if git_commits.has_edits(record.session_id, candidate):
+                scope = candidate
+        except Exception:
+            logger.debug("Git edit journal unavailable", exc_info=True)
+    if scope is not None:
+        try:
+            uuid.UUID(record.session_id)
+        except ValueError:
+            body = json.loads(payload)
+            original_id = body["session_id"]
+            body["session_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"rclm:{scope}:{original_id}"))
+            body["extra_fields"].setdefault("original_conversation_id", original_id)
+            payload = json.dumps(body)
 
     delays = _RETRY_DELAYS[:max_retries]
     for attempt, delay in enumerate(delays, start=1):
         try:
             async with session.post(url, data=payload, headers=headers) as resp:
                 if 200 <= resp.status < 300:
+                    if scope is not None:
+                        try:
+                            receipt = await resp.json() if resp.status != 202 else None
+                        except (AttributeError, TypeError, ValueError, aiohttp.ClientError):
+                            receipt = {}
+                        git_capture.ingest_outcome(record.session_id, creds, receipt)
+                        try:
+                            git_commits.clear_session_retry(
+                                record.session_id, scope, queued_before=upload_started
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Could not clear uploaded Git session retry", exc_info=True
+                            )
                     return UploadOutcome(UploadStatus.UPLOADED, http_status=resp.status)
                 if resp.status < 500 and resp.status != 429:
                     logger.warning(
@@ -150,7 +189,7 @@ async def upload(
                     resp.status,
                     delay,
                 )
-        except (aiohttp.ClientError, OSError) as exc:
+        except (aiohttp.ClientError, OSError, TimeoutError) as exc:
             logger.warning(
                 "rclm upload attempt %d/%d failed: %s; retrying in %.1fs",
                 attempt,
@@ -160,6 +199,12 @@ async def upload(
             )
         await asyncio.sleep(delay)
 
+    if scope is not None:
+        try:
+            if git_commits.queue_session_retry(record.session_id, scope, payload):
+                return UploadOutcome(UploadStatus.QUEUED)
+        except Exception:
+            logger.debug("Could not queue Git session for retry", exc_info=True)
     logger.error("rclm upload failed after all retries; quarantining record locally")
     path = _quarantine(record, payload=payload)
     return UploadOutcome(

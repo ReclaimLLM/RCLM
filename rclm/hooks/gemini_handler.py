@@ -35,6 +35,7 @@ from rclm.hooks import (
     context_memory,
     dedupe,
     dlp,
+    hook_health,
     read_cache,
     result_delta,
     session_store,
@@ -138,6 +139,11 @@ def _handle_after_tool(session_id: str, payload: dict) -> dict | None:
 
     cfg = _config.load()
     cwd = _resolve_cwd(session_id, payload)
+    from rclm.hooks.git_capture import capture_tool
+
+    capture_tool(
+        session_id, cwd, tool_name, payload.get("tool_input"), payload.get("tool_response")
+    )
     captured_response = tool_response
     dlp_replacement: str | None = None
     if _config.dlp_enabled(cfg):
@@ -645,7 +651,8 @@ def main() -> None:
     hook_output: dict = {}
     if handler_fn is not None:
         try:
-            result = handler_fn(session_id, payload)
+            with hook_health.track("gemini", event_name):
+                result = handler_fn(session_id, payload)
             if isinstance(result, dict):
                 hook_output = result
         except Exception:

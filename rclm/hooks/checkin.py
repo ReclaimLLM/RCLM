@@ -13,7 +13,7 @@ import aiohttp
 
 from rclm import _config, _device
 from rclm._http import create_tcp_connector
-from rclm.hooks import integrity, routing
+from rclm.hooks import hook_health, integrity, routing
 from rclm.hooks.updater import installed_version
 
 logger = logging.getLogger(__name__)
@@ -100,6 +100,12 @@ async def async_checkin(
     if not force and not event and not _should_send(fingerprint):
         return None
 
+    # Kept out of the fingerprint: run counts change on every hook call and
+    # would otherwise defeat the throttle.
+    health, health_claimed = hook_health.claim_summary()
+    if health:
+        payload["hook_health"] = health
+
     headers = {
         "Content-Type": "application/json",
         "X-API-Key": creds.api_key,
@@ -124,6 +130,8 @@ async def async_checkin(
                 return None
             if pending:
                 _config.patch(pending_events=[])
+            if health_claimed:
+                hook_health.release_claim()
             parsed: dict[str, Any]
             try:
                 parsed = json.loads(body)

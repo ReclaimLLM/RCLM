@@ -30,6 +30,7 @@ from rclm.hooks import (
     brief_cache,
     brief_rank,
     dlp,
+    hook_health,
     loop_breaker,
     read_cache,
     session_store,
@@ -394,6 +395,11 @@ def _handle_post_tool_use(payload: dict) -> None:
                 },
             )
         else:
+            from rclm.hooks.git_capture import capture_tool
+
+            roots = payload.get("workspacePaths")
+            cwd = roots[0] if isinstance(roots, list) and len(roots) == 1 else ""
+            capture_tool(session_id, cwd, tool_name, tool_input, {})
             session_store.append_event(
                 session_id,
                 {
@@ -516,18 +522,19 @@ def main() -> None:
         sys.exit(0)
 
     try:
-        if hook_name == "PreInvocation":
-            _handle_pre_invocation(payload)
-        elif hook_name == "PostInvocation":
-            _handle_post_invocation(payload)
-        elif hook_name == "PreToolUse":
-            _handle_pre_tool_use(payload)
-        elif hook_name == "PostToolUse":
-            _handle_post_tool_use(payload)
-        elif hook_name == "Stop":
-            _handle_stop(payload)
-        else:
-            print("{}")
+        with hook_health.track("antigravity", hook_name):
+            if hook_name == "PreInvocation":
+                _handle_pre_invocation(payload)
+            elif hook_name == "PostInvocation":
+                _handle_post_invocation(payload)
+            elif hook_name == "PreToolUse":
+                _handle_pre_tool_use(payload)
+            elif hook_name == "PostToolUse":
+                _handle_post_tool_use(payload)
+            elif hook_name == "Stop":
+                _handle_stop(payload)
+            else:
+                print("{}")
     except Exception:
         logger.exception("rclm-antigravity-hooks: unhandled error in hook %s", hook_name)
         if hook_name in {"PreInvocation", "PostInvocation"}:

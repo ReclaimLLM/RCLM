@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from rclm._models import FileDiff, ToolCall
@@ -55,6 +56,7 @@ class CodexTranscriptData:
     file_diffs: list[FileDiff] = field(default_factory=list)
     model: str | None = None
     usage: CodexUsage | None = None
+    applied_edits: list[tuple[str, FileDiff]] = field(default_factory=list)
 
 
 def parse_transcript(transcript_path: str | None) -> CodexTranscriptData:
@@ -94,8 +96,13 @@ def _extract(entries: Iterable[dict]) -> CodexTranscriptData:
     usage = CodexUsageAccumulator()
     # Function call results arrive in separate transcript items keyed by call_id.
     pending_calls: dict[str, ToolCall] = {}
+    turn_cwd = ""
 
+    tagged = 0
     for entry in entries:
+        # data.model changes only on session_meta/turn_context entries, which add no
+        # messages, so messages appended since the last pass belong to the current turn.
+        tagged = _tag_turn_model(data.messages, tagged, data.model)
         timestamp = entry.get("timestamp", "")
         entry_type = entry.get("type")
         payload = entry.get("payload") or {}
@@ -103,6 +110,7 @@ def _extract(entries: Iterable[dict]) -> CodexTranscriptData:
             continue
 
         if entry_type == "session_meta":
+            turn_cwd = payload.get("cwd") or ""
             model = (
                 payload.get("model") or payload.get("rollout_model") or payload.get("model_slug")
             )
@@ -111,6 +119,7 @@ def _extract(entries: Iterable[dict]) -> CodexTranscriptData:
             continue
 
         if entry_type == "turn_context":
+            turn_cwd = payload.get("cwd") or turn_cwd
             model = payload.get("model")
             if model:
                 data.model = str(model)
@@ -122,7 +131,24 @@ def _extract(entries: Iterable[dict]) -> CodexTranscriptData:
                 if isinstance(info, dict):
                     usage.add_snapshot(info.get("total_token_usage"))
             elif payload.get("type") == "patch_apply_end":
-                data.file_diffs.extend(_parse_patch_apply_end(payload, timestamp))
+                changes = _parse_patch_apply_end(payload, timestamp)
+                data.file_diffs.extend(changes)
+                if payload.get("success") is True:
+                    for change in changes:
+                        for hunk in re.split(r"(?m)(?=^@@ )", change.unified_diff):
+                            before, after = _diff_sides(hunk)
+                            if before != after:
+                                data.applied_edits.append(
+                                    (
+                                        turn_cwd,
+                                        replace(
+                                            change,
+                                            before=None if change.before is None else before,
+                                            after=None if change.after is None else after,
+                                            unified_diff=hunk,
+                                        ),
+                                    )
+                                )
             _extract_event_message(payload, timestamp, data, seen_messages)
             continue
 
@@ -160,6 +186,7 @@ def _extract(entries: Iterable[dict]) -> CodexTranscriptData:
                 # text from non-text results without lossy reconstruction.
                 call.tool_result = payload.get("output")
 
+    _tag_turn_model(data.messages, tagged, data.model)
     data.file_diffs = _dedupe_file_diffs(data.file_diffs)
     data.usage = usage.total()
     return data
@@ -288,6 +315,16 @@ def _extract_response_message(
             "\n".join(text_parts),
             timestamp,
         )
+
+
+def _tag_turn_model(messages: list[dict], start: int, model: str | None) -> int:
+    """Set the turn's model on assistant messages appended since `start`."""
+    if model:
+        for message in messages[start:]:
+            if message.get("role") == "assistant":
+                message.setdefault("model", model)
+                message.setdefault("model_source", "transcript")
+    return len(messages)
 
 
 def _append_message(

@@ -135,25 +135,30 @@ def test_pre_tool_use_dlp_deny(monkeypatch, tmp_path, capsys):
     assert "DLP blocked" in output["hookSpecificOutput"]["permissionDecisionReason"]
 
 
-def test_post_tool_use(monkeypatch, tmp_path):
+@pytest.mark.parametrize("surface", ["vscode", "cli"])
+def test_post_tool_use(monkeypatch, tmp_path, surface):
     monkeypatch.setattr(session_store, "_SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setattr(_config, "CONFIG_PATH", tmp_path / "config.json")
 
+    output = "On branch main\nnothing to commit"
     payload = {
         "session_id": "copilot-sess-1",
         "tool_name": "bash",
         "tool_input": {"command": "git status"},
         "tool_use_id": "tool-call-1",
-        "tool_response": "On branch main\nnothing to commit",
         "timestamp": "2026-10-08T12:02:05Z",
     }
+    if surface == "cli":
+        payload["tool_result"] = {"result_type": "success", "text_result_for_llm": output}
+    else:
+        payload["tool_response"] = output
     _run_handler("PostToolUse", payload, monkeypatch)
 
     events = session_store.read_events("copilot-sess-1")
     assert len(events) == 1
     assert events[0]["event_type"] == "PostToolUse"
     assert events[0]["tool_name"] == "bash"
-    assert events[0]["tool_response"] == "On branch main\nnothing to commit"
+    assert events[0]["tool_response"] == output
 
 
 def test_subagent_and_compact_events(monkeypatch, tmp_path):

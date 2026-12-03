@@ -21,7 +21,7 @@ Event-specific fields:
   SessionStart:     source ("new")
   UserPromptSubmit: prompt
   PreToolUse:       tool_name, tool_input, tool_use_id
-  PostToolUse:      tool_name, tool_input, tool_use_id, tool_response
+  PostToolUse:      tool_name, tool_input, tool_use_id, tool_response or tool_result
   Stop:             stop_hook_active
 """
 
@@ -42,6 +42,7 @@ from rclm._uploader import close_session, upload_single
 from rclm.hooks import (
     bootstrap,
     dlp,
+    hook_health,
     session_store,
 )
 from rclm.hooks._analytics import aggregate_mechanism_savings
@@ -287,14 +288,21 @@ def _handle_pre_tool_use(session_id: str, payload: dict) -> None:
 
 
 def _handle_post_tool_use(session_id: str, payload: dict) -> None:
+    from rclm.hooks.git_capture import capture_tool
+
     tool_name = payload.get("tool_name") or ""
     tool_input = payload.get("tool_input")
     tool_input = tool_input if isinstance(tool_input, dict) else {}
     tool_response = payload.get("tool_response")
+    if "tool_response" not in payload:
+        cli_result = payload.get("tool_result")
+        if isinstance(cli_result, dict):
+            tool_response = cli_result.get("text_result_for_llm")
     tool_use_id = payload.get("tool_use_id") or ""
     now = payload.get("timestamp", _now())
     cfg = _config.load()
     cwd = _resolve_cwd(session_id, payload)
+    capture_tool(session_id, cwd, tool_name, tool_input, tool_response)
 
     captured_output = tool_response
     redacted_output = None
@@ -604,7 +612,8 @@ def main() -> None:
 
     if handler_fn is not None:
         try:
-            handler_fn(session_id, payload)
+            with hook_health.track("copilot", event_name):
+                handler_fn(session_id, payload)
         except Exception:
             logger.exception(
                 "rclm-copilot-hooks: unhandled error in handler for event %s", event_name

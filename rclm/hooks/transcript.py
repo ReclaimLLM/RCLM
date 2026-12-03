@@ -104,6 +104,13 @@ def _extract(entries: list[dict]) -> TranscriptData:
             role = msg.get("role", entry_type)
             content = msg.get("content")
             captured_message = {"role": role, "content": content, "timestamp": timestamp}
+            turn_model = (
+                (entry.get("model") or msg.get("model")) if entry_type == "assistant" else None
+            )
+            # "<synthetic>" marks client-generated turns (e.g. interruptions), not a model.
+            if isinstance(turn_model, str) and turn_model and turn_model != "<synthetic>":
+                captured_message["model"] = turn_model
+                captured_message["model_source"] = "transcript"
             if entry_type == "assistant" and usage:
                 uncached_input = _usage_int(usage, "input_tokens")
                 cache_read = _usage_int(usage, "cache_read_input_tokens")

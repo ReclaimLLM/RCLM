@@ -62,6 +62,7 @@ from rclm.hooks import (
     context_memory,
     dedupe,
     dlp,
+    hook_health,
     image_eviction,
     image_lifecycle,
     read_cache,
@@ -971,6 +972,13 @@ def _handle_stop(session_id: str, payload: dict) -> None:
 
     transcript_path = payload.get("transcript_path")
     transcript_data = codex_transcript.parse_transcript(transcript_path)
+    from rclm.hooks.git_capture import capture_edit
+
+    for edit_cwd, edit in transcript_data.applied_edits:
+        if edit.timestamp:
+            capture_edit(
+                session_id, edit_cwd, edit.path, edit.before, edit.after, timestamp=edit.timestamp
+            )
 
     last_assistant_message = payload.get("last_assistant_message", "")
     fallback_messages = _build_messages(events, last_assistant_message)
@@ -1076,7 +1084,8 @@ def main() -> None:
 
     if handler_fn is not None:
         try:
-            handler_fn(session_id, payload)
+            with hook_health.track("codex", event_name):
+                handler_fn(session_id, payload)
         except Exception:
             logger.exception(
                 "rclm-codex-hooks: unhandled error in handler for event %s", event_name

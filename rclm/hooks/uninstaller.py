@@ -468,6 +468,13 @@ def main() -> None:
                 if p.exists():
                     _uninstall_copilot(p)
 
+    full_uninstall = use_global and not any(
+        getattr(args, provider, False) for provider in (*providers, "vscode")
+    )
+    if args.purge_config or full_uninstall:
+        from rclm.git_worker import provision
+
+        provision(remove=True)
     if args.purge_config:
         _purge_config()
 

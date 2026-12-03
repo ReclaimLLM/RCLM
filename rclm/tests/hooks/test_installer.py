@@ -555,7 +555,57 @@ def test_cursor_all_expected_events_present(tmp_path, monkeypatch):
     settings = _read_settings(tmp_path / ".cursor" / "hooks.json")
     assert set(settings["hooks"]) == set(installer._CURSOR_HOOKS_TO_INJECT)
     for event, entries in installer._CURSOR_HOOKS_TO_INJECT.items():
-        assert settings["hooks"][event] == entries
+        installed = [
+            {k: v for k, v in hook.items() if k not in {"failClosed", "timeout"}}
+            for hook in settings["hooks"][event]
+        ]
+        assert installed == entries
+
+
+def test_cursor_shell_gate_fails_closed_by_default(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(installer, "_resolve_binary", lambda name: name)
+
+    _run_install(monkeypatch, tmp_path, "--cursor")
+
+    hooks = _read_settings(tmp_path / ".cursor" / "hooks.json")["hooks"]
+    assert hooks["beforeShellExecution"][0]["failClosed"] is True
+    assert hooks["beforeShellExecution"][0]["timeout"] == 30
+    gated = installer.CURSOR_FAIL_CLOSED_EVENTS
+    for event, entries in hooks.items():
+        if event not in gated:
+            assert all("failClosed" not in hook for hook in entries), event
+
+
+def test_cursor_fail_open_reinstall_removes_fail_closed_and_persists(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(installer, "_resolve_binary", lambda name: name)
+
+    _run_install(monkeypatch, tmp_path, "--cursor")
+    _run_install(monkeypatch, tmp_path, "--cursor", "--fail-open")
+    shell = _read_settings(tmp_path / ".cursor" / "hooks.json")["hooks"]["beforeShellExecution"]
+    assert shell == [{"command": "rclm-cursor-hooks beforeShellExecution"}]
+
+    # A later plain reinstall (e.g. --repair) keeps the saved fail-open choice.
+    _run_install(monkeypatch, tmp_path, "--cursor")
+    shell = _read_settings(tmp_path / ".cursor" / "hooks.json")["hooks"]["beforeShellExecution"]
+    assert "failClosed" not in shell[0]
+
+
+def test_cursor_fail_closed_preserves_user_hooks(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(installer, "_resolve_binary", lambda name: name)
+    path = tmp_path / ".cursor" / "hooks.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps({"version": 1, "hooks": {"beforeShellExecution": [{"command": "./mine.sh"}]}})
+    )
+
+    _run_install(monkeypatch, tmp_path, "--cursor")
+
+    shell = _read_settings(path)["hooks"]["beforeShellExecution"]
+    assert shell[0] == {"command": "./mine.sh"}
+    assert shell[1]["failClosed"] is True
 
 
 def test_local_default_does_not_install_openclaw(tmp_path, monkeypatch):

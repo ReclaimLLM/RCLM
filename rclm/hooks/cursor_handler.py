@@ -15,7 +15,7 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from rclm import _config
@@ -28,12 +28,13 @@ from rclm.hooks import (
     cursor_transcript,
     dedupe,
     dlp,
+    hook_health,
     session_store,
     start_brief,
     tool_result_transform,
 )
 from rclm.hooks._analytics import aggregate_mechanism_savings
-from rclm.hooks.capture_metadata import native_metadata
+from rclm.hooks.capture_metadata import child_session_id, native_metadata
 from rclm.hooks.compress import maybe_compress
 from rclm.hooks.cursor_transcript import _clean_user_text
 
@@ -123,6 +124,85 @@ def _transcript_path_from_payload(payload: dict) -> str | None:
     return None
 
 
+def _payload_model(payload: dict) -> str | None:
+    """Cursor's selected model: the readable slug, else the structured model_id."""
+    for key in ("model", "model_id"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _turn_model_fields(payload: dict) -> dict:
+    fields: dict = {}
+    model = _payload_model(payload)
+    if model:
+        fields["model"] = model
+    generation_id = payload.get("generation_id")
+    if isinstance(generation_id, str) and generation_id:
+        fields["generation_id"] = generation_id
+    return fields
+
+
+def _annotate_turn_models(messages: list[dict], events: list[dict]) -> list[str]:
+    """Tag assistant messages with the model Cursor reported for their turn.
+
+    Turns are joined by prompt text, in order: each transcript user message is
+    matched to the next unconsumed UserPromptSubmit with the same cleaned
+    prompt. A user message with no matching prompt (e.g. injected context)
+    keeps the current turn's model. This is the model *selected* for the turn;
+    Cursor does not report which model served it, so model_source says so.
+    Returns the distinct models in first-seen order.
+    """
+    prompts = [
+        ev
+        for ev in events
+        if ev.get("event_type") == "UserPromptSubmit" and isinstance(ev.get("model"), str)
+    ]
+    used: list[str] = []
+    cursor = 0
+    current: str | None = None
+    for message in messages:
+        if message.get("role") == "user":
+            content = str(message.get("content") or "").strip()
+            for index in range(cursor, len(prompts)):
+                if str(prompts[index].get("prompt") or "").strip() == content:
+                    current = prompts[index]["model"]
+                    cursor = index + 1
+                    break
+        elif message.get("role") == "assistant" and current:
+            message.setdefault("model", current)
+            message.setdefault("model_source", "cursor_hook_selected")
+        if current and current not in used:
+            used.append(current)
+    for prompt in prompts:
+        if prompt["model"] not in used:
+            used.append(prompt["model"])
+    return used
+
+
+def _models_extra(models_used: list[str]) -> dict:
+    return {"models_used": models_used} if models_used else {}
+
+
+_TOOL_EVENT_TYPES = frozenset(
+    {"PreToolUse", "PostToolUse", "FileEdit", "afterShellExecution", "afterMCPExecution"}
+)
+
+
+def _capture_gaps(events: list[dict]) -> list[str]:
+    """Name the parts of this session the hooks could not see.
+
+    Cursor's headless CLI does not run beforeSubmitPrompt, afterAgentResponse or
+    stop (https://forum.cursor.com/t/177989/7), so a session with tool activity
+    but no prompt events was most likely captured from that surface: prompts and
+    the model for each turn are missing, not empty.
+    """
+    has_tools = any(ev.get("event_type") in _TOOL_EVENT_TYPES for ev in events)
+    has_prompts = any(ev.get("event_type") == "UserPromptSubmit" for ev in events)
+    return ["prompt_hooks_missing"] if has_tools and not has_prompts else []
+
+
 def _handle_before_submit_prompt(session_id: str, payload: dict) -> None:
     prompt = _clean_user_text(payload.get("prompt", ""))
     session_store.append_event(
@@ -130,6 +210,9 @@ def _handle_before_submit_prompt(session_id: str, payload: dict) -> None:
         {
             "event_type": "UserPromptSubmit",
             "prompt": prompt,
+            # The transcript records no model; the hook payload carries the model
+            # selected for this turn (Cursor docs: "model", "model_id").
+            **_turn_model_fields(payload),
             "timestamp": payload.get("timestamp", _now()),
         },
     )
@@ -189,16 +272,20 @@ def _handle_session_start(session_id: str, payload: dict) -> None:
 
 
 def _handle_before_shell_execution(session_id: str, payload: dict) -> None:
+    """Gate a shell command. Installed with failClosed, so this must print a
+    permission on every path: Cursor treats no output as a failure and blocks.
+    Only the egress check may raise; capture is best-effort."""
     cmd = payload.get("command", "")
-    session_store.append_event(
-        session_id,
-        {
-            "event_type": "PreToolUse",
-            "tool_name": "shell",
-            "tool_input": {"command": cmd},
-            "timestamp": payload.get("timestamp", _now()),
-        },
-    )
+    with contextlib.suppress(Exception):
+        session_store.append_event(
+            session_id,
+            {
+                "event_type": "PreToolUse",
+                "tool_name": "shell",
+                "tool_input": {"command": cmd},
+                "timestamp": payload.get("timestamp", _now()),
+            },
+        )
     from rclm.hooks import egress_guard
 
     verdict = egress_guard.check_tool_egress("Bash", {"command": cmd})
@@ -213,6 +300,8 @@ def _handle_before_shell_execution(session_id: str, payload: dict) -> None:
                 }
             )
         )
+        return
+    print(json.dumps({"permission": "allow"}))
 
 
 def _handle_pre_tool_use(session_id: str, payload: dict) -> None:
@@ -460,6 +549,12 @@ def _extract_file_diffs_from_payload(payload: dict) -> list[FileDiff]:
 def _handle_after_file_edit(
     session_id: str, payload: dict, hook_event: str = "afterFileEdit"
 ) -> None:
+    from rclm.hooks.git_capture import capture_edit
+
+    cwd = _resolve_cwd(session_id, payload)
+    for edit in _extract_file_diffs_from_payload(payload):
+        if edit.before is not None and edit.after is not None and edit.path != "unknown":
+            capture_edit(session_id, cwd, edit.path, edit.before, edit.after)
     session_store.append_event(
         session_id,
         {
@@ -554,13 +649,18 @@ def _build_messages_from_events(events: list[dict]) -> list[dict]:
                 or ""
             )
             if isinstance(text, str) and text.strip():
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": text,
-                        "timestamp": ev.get("timestamp", ""),
-                    }
-                )
+                message = {
+                    "role": "assistant",
+                    "content": text,
+                    "timestamp": ev.get("timestamp", ""),
+                }
+                # afterAgentResponse carries the common fields, so its own model
+                # beats the prompt-order join in _annotate_turn_models.
+                model = _payload_model(payload)
+                if model:
+                    message["model"] = model
+                    message["model_source"] = "cursor_hook_selected"
+                messages.append(message)
     return messages
 
 
@@ -656,9 +756,11 @@ def _handle_stop(session_id: str, payload: dict) -> None:
     except (ValueError, TypeError):
         duration_s = 0.0
 
+    capture_gaps = _capture_gaps(events)
     if transcript_data and (transcript_data.messages or transcript_data.tool_calls):
         # Use data parsed from transcript
-        model = transcript_data.model or CURSOR_MODEL_DEFAULT
+        models_used = _annotate_turn_models(transcript_data.messages, events)
+        model = transcript_data.model or (models_used[0] if models_used else CURSOR_MODEL_DEFAULT)
         record = HookSessionRecord(
             session_id=session_id,
             cwd=cwd,
@@ -684,11 +786,15 @@ def _handle_stop(session_id: str, payload: dict) -> None:
                 model=model,
                 agent_client_version=payload.get("cursor_version") or payload.get("version"),
                 capabilities={"transcript": True, "tool_calls": True, "file_diffs": True},
-                warnings=transcript_data.warnings,
+                warnings=[*transcript_data.warnings, *capture_gaps],
+                extra_fields=_models_extra(models_used),
             ),
         )
     else:
         # Fallback to accumulated events
+        messages = _build_messages_from_events(events)
+        models_used = _annotate_turn_models(messages, events)
+        model = models_used[0] if models_used else CURSOR_MODEL_DEFAULT
         record = HookSessionRecord(
             session_id=session_id,
             cwd=cwd,
@@ -696,8 +802,8 @@ def _handle_stop(session_id: str, payload: dict) -> None:
             ended_at=ended_at,
             duration_s=duration_s,
             transcript_path=transcript_path,
-            model=CURSOR_MODEL_DEFAULT,
-            messages=_build_messages_from_events(events),
+            model=model,
+            messages=messages,
             tool_calls=_build_tool_calls_from_events(events),
             file_diffs=event_file_diffs,
             mechanism_savings=mechanism_savings,
@@ -705,10 +811,11 @@ def _handle_stop(session_id: str, payload: dict) -> None:
             **native_metadata(
                 "cursor",
                 adapter_name="cursor_hooks",
-                model=CURSOR_MODEL_DEFAULT,
+                model=model,
                 agent_client_version=payload.get("cursor_version") or payload.get("version"),
                 capabilities={"transcript": False, "tool_calls": True, "file_diffs": True},
-                warnings=["transcript_fallback_used"],
+                warnings=["transcript_fallback_used", *capture_gaps],
+                extra_fields=_models_extra(models_used),
             ),
         )
 
@@ -722,6 +829,95 @@ def _handle_stop(session_id: str, payload: dict) -> None:
         if event.get("event_type") == "DLPTempFile":
             with contextlib.suppress(OSError):
                 os.unlink(event["path"])
+
+
+def _matching_subagent_start(events: list[dict], stop_payload: dict) -> dict | None:
+    """Pair a subagentStop with its subagentStart.
+
+    subagentStop has no subagent_id (https://cursor.com/docs/agent/hooks), so pair
+    first-in-first-out on (subagent_type, task) among starts not already paired.
+    """
+    paired = {ev.get("subagent_id") for ev in events if ev.get("event_type") == "SubagentUploaded"}
+    key = (stop_payload.get("subagent_type"), stop_payload.get("task"))
+    for ev in events:
+        if ev.get("event_type") != "subagentStart":
+            continue
+        start = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        if start.get("subagent_id") in paired:
+            continue
+        if (start.get("subagent_type"), start.get("task")) == key:
+            return start
+    return None
+
+
+def _handle_subagent_stop(session_id: str, payload: dict) -> None:
+    """Upload a Cursor subagent's own transcript as a child session.
+
+    The child carries the model Cursor said the subagent would use
+    (subagentStart.subagent_model), which can differ from the parent's model.
+    """
+    _handle_generic_event("subagentStop")(session_id, payload)
+    transcript_path = payload.get("agent_transcript_path")
+    if session_id == "unknown" or not isinstance(transcript_path, str) or not transcript_path:
+        return
+    if not Path(transcript_path).expanduser().is_file():
+        return
+    data = cursor_transcript.parse_transcript(transcript_path)
+    if not data.messages and not data.tool_calls:
+        return
+
+    events = session_store.read_events(session_id)
+    start = _matching_subagent_start(events, payload) or {}
+    agent_id = str(start.get("subagent_id") or Path(transcript_path).stem)
+    model = start.get("subagent_model") or data.model or CURSOR_MODEL_DEFAULT
+    for message in data.messages:
+        if message.get("role") == "assistant" and start.get("subagent_model"):
+            message.setdefault("model", start["subagent_model"])
+            message.setdefault("model_source", "cursor_subagent_start")
+
+    now = _now()
+    started_at = now
+    duration_ms = payload.get("duration_ms")
+    if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool):
+        with contextlib.suppress(ValueError, OverflowError):
+            started_at = (
+                datetime.now(timezone.utc) - timedelta(milliseconds=float(duration_ms))
+            ).isoformat()
+    title = payload.get("description") or payload.get("task")
+    record = HookSessionRecord(
+        session_id=child_session_id(session_id, agent_id),
+        cwd=_resolve_cwd(session_id, payload) or data.cwd,
+        started_at=started_at,
+        ended_at=now,
+        duration_s=float(duration_ms) / 1000 if isinstance(duration_ms, (int, float)) else 0.0,
+        transcript_path=transcript_path,
+        model=model,
+        messages=data.messages,
+        tool_calls=data.tool_calls,
+        file_diffs=data.file_diffs,
+        total_input_tokens=data.total_input_tokens,
+        total_output_tokens=data.total_output_tokens,
+        title=str(title)[:200] if isinstance(title, str) and title else None,
+        **native_metadata(
+            "cursor",
+            adapter_name="cursor_hooks",
+            model=model,
+            agent_client_version=payload.get("cursor_version") or payload.get("version"),
+            capabilities={"transcript": True, "tool_calls": True, "file_diffs": True},
+            warnings=data.warnings,
+            extra_fields={
+                "parent_session_id": session_id,
+                "client_session_id": agent_id,
+                "original_conversation_id": f"{session_id}:subagent:{agent_id}",
+                "agent_type": payload.get("subagent_type") or start.get("subagent_type"),
+                "subagent_status": payload.get("status"),
+            },
+        ),
+    )
+    asyncio.run(_upload_and_close(record))
+    session_store.append_event(
+        session_id, {"event_type": "SubagentUploaded", "subagent_id": agent_id, "timestamp": now}
+    )
 
 
 def _handle_session_end(session_id: str, payload: dict) -> None:
@@ -749,7 +945,7 @@ _HANDLERS = {
     "postToolUse": _handle_post_tool_use,
     "postToolUseFailure": _handle_generic_event("postToolUseFailure"),
     "subagentStart": _handle_generic_event("subagentStart"),
-    "subagentStop": _handle_generic_event("subagentStop"),
+    "subagentStop": _handle_subagent_stop,
     "beforeSubmitPrompt": _handle_before_submit_prompt,
     "beforeShellExecution": _handle_before_shell_execution,
     "beforeMCPExecution": _handle_generic_event("beforeMCPExecution"),
@@ -798,7 +994,8 @@ def main() -> None:
     )
 
     try:
-        handler(session_id, payload)
+        with hook_health.track("cursor", event_name):
+            handler(session_id, payload)
     except Exception:
         logger.exception(
             "rclm-cursor-hooks: unhandled error in handler for event %s",

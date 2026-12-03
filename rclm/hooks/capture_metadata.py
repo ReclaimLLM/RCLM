@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
+import uuid
+
 ADAPTER_VERSION = "1"
+_SUBAGENT_NAMESPACE = uuid.UUID("6ba7b811-9dad-11d1-80b4-00c04fd430c8")
+
+
+def child_session_id(parent_session_id: str, agent_id: str) -> str:
+    """Stable session ID for a subagent, so re-uploads update one child session."""
+    return str(
+        uuid.uuid5(
+            _SUBAGENT_NAMESPACE,
+            f"urn:reclaimllm:{parent_session_id}:subagent:{agent_id}",
+        )
+    )
 
 
 def model_provider(model: str | None) -> str | None:

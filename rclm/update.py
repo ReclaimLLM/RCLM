@@ -173,6 +173,7 @@ def main() -> None:
                 "-c",
                 (
                     "from rclm import _device; from rclm.hooks import checkin; "
+                    "from rclm.git_worker import provision; provision(); "
                     "_device.ensure_device_id(); checkin.maybe_checkin(force=True)"
                 ),
             ],

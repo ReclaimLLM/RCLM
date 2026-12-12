@@ -22,14 +22,15 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from rclm import _config
-from rclm.hooks import session_store
+from rclm.hooks import brief_cache, session_store
 from rclm.hooks._analytics import estimate_tokens
-from rclm.hooks._project_key import cache_db_path, derive_project_key
+from rclm.hooks._project_key import _git_root, cache_db_path, derive_project_key
 
 _CONFIDENCE_THRESHOLD = 0.35  # tau; starting value, tune in shadow mode (PRD §4)
 _MIN_FILES = 2
@@ -38,6 +39,8 @@ _MAX_DISPLAY_SESSIONS = 3
 _MAX_COCHANGE_DISPLAY = 6
 _MAX_CHANGED_SINCE_DISPLAY = 3
 _BUDGET_SECONDS = 0.150  # hard deadline; fail open past this (PRD §3.2/§7)
+_MAX_SHADOW_HINTS = 2
+_MAX_SHADOW_PATH_CHECKS = 16
 _MAX_CHARS = 2500
 _RECENCY_HALF_LIFE_DAYS = 30.0
 _MIN_TASK_SHAPED_TOKENS = 4
@@ -168,8 +171,14 @@ def _now_iso() -> str:
 
 
 def _rank(
-    db_path: Path, *, prompt: str, cwd: str, deadline: float
-) -> tuple[str, set[str], int] | None:
+    db_path: Path,
+    *,
+    prompt: str,
+    cwd: str,
+    deadline: float,
+    as_of: datetime | None = None,
+    shadow_candidates: list[str] | None = None,
+) -> tuple[str, list[str], int] | None:
     if time.monotonic() > deadline:
         return None
     tokens = _tokenize(prompt)
@@ -178,20 +187,20 @@ def _rank(
     token_set = set(tokens)
 
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=0)
     except sqlite3.DatabaseError:
         return None
     conn.row_factory = sqlite3.Row
     try:
-        match_query = " OR ".join(f'"{t}"' for t in dict.fromkeys(tokens))
-        try:
-            fts_rows = conn.execute(
-                "SELECT session_id, paths, bm25(sessions_fts) AS rank FROM sessions_fts "
-                "WHERE sessions_fts MATCH ? ORDER BY rank LIMIT 20",
-                (match_query,),
-            ).fetchall()
-        except sqlite3.OperationalError:
+        conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1_000)
+        if not brief_cache.cache_is_usable(conn):
             return None
+        match_query = " OR ".join(f'"{t}"' for t in dict.fromkeys(tokens))
+        fts_rows = conn.execute(
+            "SELECT session_id, paths, bm25(sessions_fts) AS rank FROM sessions_fts "
+            "WHERE sessions_fts MATCH ? ORDER BY rank LIMIT 20",
+            (match_query,),
+        ).fetchall()
         if not fts_rows or time.monotonic() > deadline:
             return None
 
@@ -200,7 +209,7 @@ def _rank(
             "SELECT session_id, title, category, agent_client, ended_at, summary FROM sessions"
         ).fetchall()
         session_by_id = {r["session_id"]: r for r in session_rows}
-        now = datetime.now(timezone.utc)
+        now = as_of or datetime.now(timezone.utc)
 
         scored: list[tuple[float, sqlite3.Row, str]] = []
         for r in fts_rows:
@@ -274,6 +283,10 @@ def _rank(
 
         ranked_files = sorted(file_scores.items(), key=lambda kv: kv[1], reverse=True)
         if len(ranked_files) < _MIN_FILES:
+            if shadow_candidates is not None:
+                shadow_candidates.extend(
+                    _rank_shadow_paths(conn, cwd, seed_scores, file_scores, token_set, deadline)
+                )
             return None
         if time.monotonic() > deadline:
             return None
@@ -317,9 +330,78 @@ def _rank(
         text = _format_brief(
             seeds=seeds, top_files=top_files, file_sha=file_sha, changed_since=changed_since
         )
-        return text, set(top_files), len(seeds)
+        if shadow_candidates is not None:
+            shadow_candidates.extend(
+                _rank_shadow_paths(conn, cwd, seed_scores, file_scores, token_set, deadline)
+            )
+        return text, top_files, len(seeds)
+    except sqlite3.DatabaseError:
+        return None
     finally:
         conn.close()
+
+
+def _checkout_file(root: Path, path: str) -> str | None:
+    if not path or "\\" in path or ".." in Path(path).parts:
+        return None
+    try:
+        relative = (root / path).resolve(strict=True).relative_to(root)
+        return relative.as_posix() if (root / relative).is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _rank_shadow_paths(
+    conn: sqlite3.Connection,
+    cwd: str,
+    seed_scores: dict[str, float],
+    file_scores: dict[str, float],
+    token_set: set[str],
+    deadline: float,
+) -> list[str]:
+    if not cwd or time.monotonic() >= deadline:
+        return []
+    placeholders = ",".join("?" * len(seed_scores))
+    try:
+        rows = conn.execute(
+            f"SELECT session_id, path FROM session_reads WHERE session_id IN ({placeholders})",
+            list(seed_scores),
+        ).fetchall()
+        if not rows:
+            return []
+        root = _git_root(cwd).resolve(strict=True)
+    except (sqlite3.DatabaseError, OSError, RuntimeError, ValueError):
+        return []
+
+    # Pack read paths are repo-relative; older edit paths can be absolute.
+    # Normalize the comparable edit scores before adding the read evidence.
+    scores: dict[str, float] = {}
+    top_edits = sorted(file_scores.items(), key=lambda item: -item[1])[:_MAX_SHADOW_PATH_CHECKS]
+    for path, score in top_edits:
+        if time.monotonic() >= deadline:
+            return []
+        relative = _checkout_file(root, path)
+        if relative is not None:
+            scores[relative] = max(score, scores.get(relative, 0.0))
+
+    read_scores: dict[str, float] = {}
+    for sid, path in rows:
+        read_scores[path] = read_scores.get(path, 0.0) + 0.5 * seed_scores[sid]
+    for path, score in read_scores.items():
+        if path not in scores and any(token in path.lower() for token in token_set):
+            score += 0.2
+        scores[path] = scores.get(path, 0.0) + score
+    ordered = sorted(scores, key=lambda path: (-scores[path], path))
+    candidates: list[str] = []
+    for path in ordered[:_MAX_SHADOW_PATH_CHECKS]:
+        if time.monotonic() >= deadline:
+            return []
+        relative = _checkout_file(root, path)
+        if relative is not None and relative not in candidates:
+            candidates.append(relative)
+            if len(candidates) == _MAX_SHADOW_HINTS:
+                break
+    return candidates
 
 
 def _format_brief(
@@ -387,7 +469,16 @@ def build_prompt_context(
     if not db_path.exists():
         return None
 
-    result = _rank(db_path, prompt=prompt, cwd=cwd, deadline=deadline)
+    shadow_candidates: list[str] = []
+    result = _rank(
+        db_path, prompt=prompt, cwd=cwd, deadline=deadline, shadow_candidates=shadow_candidates
+    )
+    if shadow_candidates:
+        with suppress(OSError):
+            session_store.append_event(
+                session_id,
+                {"event_type": "StartBriefReadHintsShadow", "candidate_paths": shadow_candidates},
+            )
     if result is None:
         return None
     text, file_paths, session_count = result
@@ -395,7 +486,7 @@ def build_prompt_context(
     if not is_first_prompt:
         state = session_store.read_start_brief_state(session_id)
         last_files = set(state.get("last_files") or [])
-        if _jaccard(last_files, file_paths) >= _JACCARD_REINJECT_THRESHOLD:
+        if _jaccard(last_files, set(file_paths)) >= _JACCARD_REINJECT_THRESHOLD:
             return None  # too similar to the last injected set -- don't repeat
 
     session_store.write_start_brief_state(

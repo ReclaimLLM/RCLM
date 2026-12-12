@@ -3,6 +3,28 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [v0.1.39] — 2026-12-12
+
+### Added
+
+- Added `rclm lookup` for repo-relative filename searches, literal matches, and bounded numbered excerpts through the agent's native shell.
+- Rank candidate paths from prior successful reads in Start Brief shadow mode for evaluation.
+
+### Fixed
+
+- Replace the Start Brief SQLite cache atomically so overlapping hooks can read a complete snapshot during refresh.
+
+### Security
+
+- Apply protected-path exclusions and output redaction to local lookup results.
+- Clear brief caches on denied access and expire shared briefs 24 hours after their last successful validation.
+
+### Performance
+
+- Record successful brief validation on HTTP 304 without rebuilding SQLite and serialize overlapping syncs for the same project.
+
+---
+
 ## [v0.1.38] — 2026-12-03
 
 ### Added

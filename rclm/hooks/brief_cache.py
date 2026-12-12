@@ -15,8 +15,10 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+import tempfile
 import time
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,8 @@ from rclm.hooks._project_key import cache_db_path, derive_project_key, write_res
 
 _SYNC_TTL_SECONDS = 900  # don't spawn more than one sync subprocess per project per 15 min
 _FETCH_TIMEOUT_SECONDS = 10.0
+_SHARED_CACHE_MAX_AGE_SECONDS = 24 * 60 * 60
+_MAX_READ_PATHS_PER_SESSION = 128
 
 _SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
@@ -44,6 +48,11 @@ CREATE TABLE session_files (
     path TEXT,
     sha_after TEXT
 );
+CREATE TABLE session_reads (
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    PRIMARY KEY (session_id, path)
+);
 CREATE TABLE files (
     path TEXT PRIMARY KEY,
     last_session_id TEXT,
@@ -59,15 +68,6 @@ CREATE TABLE cochange (
 CREATE INDEX session_files_session_idx ON session_files(session_id);
 CREATE INDEX session_files_path_idx ON session_files(path);
 CREATE INDEX cochange_path_idx ON cochange(path);
-"""
-
-_DROP_ALL = """
-DROP TABLE IF EXISTS meta;
-DROP TABLE IF EXISTS sessions;
-DROP TABLE IF EXISTS sessions_fts;
-DROP TABLE IF EXISTS session_files;
-DROP TABLE IF EXISTS files;
-DROP TABLE IF EXISTS cochange;
 """
 
 
@@ -124,24 +124,51 @@ def schedule_sync(cwd: str) -> bool:
 
 
 def rebuild_cache(db_path: Path, pack: dict[str, Any]) -> None:
-    """Replace the local cache's contents with a freshly fetched pack.
-
-    Drop-and-recreate inside one connection/transaction: the only reader is
-    this same developer's short-lived, single-threaded hook process, so there
-    is no concurrent-reader hazard to design around.
-    """
+    """Publish a complete cache so concurrent readers always see one snapshot."""
     _ensure_private_dir(db_path.parent)
+    with tempfile.TemporaryDirectory(dir=db_path.parent) as directory:
+        replacement = Path(directory) / db_path.name
+        _write_cache(replacement, pack)
+        replacement.chmod(0o600)
+        os.replace(replacement, db_path)
+
+
+@contextmanager
+def _sync_slot(db_path: Path) -> Iterator[bool]:
+    """Allow only one validator or publisher for an effective project key."""
+    _ensure_private_dir(db_path.parent)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(db_path.with_suffix(".sync-lock"), timeout=0)
+        # A SQLite write lock is released even if the background process exits.
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.DatabaseError:
+        if conn is not None:
+            conn.close()
+        yield False
+    else:
+        try:
+            yield True
+        finally:
+            conn.close()
+
+
+def _write_cache(db_path: Path, pack: dict[str, Any]) -> None:
     conn = sqlite3.connect(db_path)
     try:
-        conn.executescript(_DROP_ALL)
         conn.executescript(_SCHEMA)
-        conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('etag', ?), ('project_name', ?), ('built_at', ?)",
-            (
-                str(pack.get("etag") or ""),
-                str(pack.get("project_name") or ""),
-                str(pack.get("built_at") or ""),
-            ),
+        conn.executemany(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            [
+                (key, str(pack.get(key) or ""))
+                for key in (
+                    "etag",
+                    "project_name",
+                    "built_at",
+                    "visibility_level",
+                )
+            ]
+            + [("validated_at", str(time.time()))],
         )
         for session in pack.get("sessions") or []:
             sid = session.get("session_id")
@@ -179,6 +206,16 @@ def rebuild_cache(db_path: Path, pack: dict[str, Any]) -> None:
                     "INSERT INTO session_files (session_id, path, sha_after) VALUES (?, ?, ?)",
                     (sid, path, f.get("sha_after")),
                 )
+            reads = session.get("read_paths")
+            if isinstance(reads, list):
+                conn.executemany(
+                    "INSERT OR IGNORE INTO session_reads (session_id, path) VALUES (?, ?)",
+                    [
+                        (sid, path)
+                        for path in reads[:_MAX_READ_PATHS_PER_SESSION]
+                        if isinstance(path, str) and path
+                    ],
+                )
         for f in pack.get("files") or []:
             path = f.get("path")
             if not path:
@@ -209,10 +246,8 @@ def rebuild_cache(db_path: Path, pack: dict[str, Any]) -> None:
 
 
 def read_cached_etag(db_path: Path) -> str | None:
-    if not db_path.exists():
-        return None
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
         try:
             row = conn.execute("SELECT value FROM meta WHERE key = 'etag'").fetchone()
             return row[0] if row else None
@@ -220,6 +255,42 @@ def read_cached_etag(db_path: Path) -> str | None:
             conn.close()
     except sqlite3.DatabaseError:
         return None
+
+
+def cache_is_usable(conn: sqlite3.Connection) -> bool:
+    """Allow offline private data and enforce a bounded lifetime for shared data."""
+    values = dict(
+        conn.execute(
+            "SELECT key, value FROM meta WHERE key IN ('visibility_level', 'validated_at')"
+        )
+    )
+    if values.get("visibility_level") == "own":
+        return True
+    try:
+        age = time.time() - float(values["validated_at"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    return 0 <= age < _SHARED_CACHE_MAX_AGE_SECONDS
+
+
+def _record_validation(db_path: Path, etag: str | None) -> None:
+    if not etag:
+        return
+    try:
+        conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=rw", uri=True)
+        try:
+            # Reject a late 304 if a concurrent sync changed the cached ETag.
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) "
+                    "SELECT 'validated_at', ? WHERE EXISTS "
+                    "(SELECT 1 FROM meta WHERE key = 'etag' AND value = ?)",
+                    (str(time.time()), etag),
+                )
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError:
+        return
 
 
 async def run_sync(project_key: str, cwd: str = "") -> bool:
@@ -237,7 +308,9 @@ async def run_sync(project_key: str, cwd: str = "") -> bool:
     write_resolved_project_name() so later UserPromptSubmit calls (which
     never touch the network) pick it up through derive_project_key().
     """
-    from rclm.mcp_server import ReclaimLLMClient, ReclaimLLMError
+    from aiohttp import ClientError
+
+    from rclm.mcp_server import BriefPackAccessDenied, ReclaimLLMClient, ReclaimLLMError
 
     creds = _config.resolve_credentials()
     if creds is None:
@@ -253,17 +326,27 @@ async def run_sync(project_key: str, cwd: str = "") -> bool:
                 effective_key = resolved
 
     db_path = cache_db_path(effective_key, creds.api_key)
-    local_etag = read_cached_etag(db_path)
-    try:
-        status, pack, _etag = await client.fetch_brief_pack(
-            effective_key, if_none_match=local_etag, timeout_seconds=_FETCH_TIMEOUT_SECONDS
-        )
-    except ReclaimLLMError:
-        return False
-    if status == 304 or pack is None:
-        return False
-    rebuild_cache(db_path, pack)
-    return True
+    with _sync_slot(db_path) as acquired:
+        if not acquired:
+            return False
+        local_etag = read_cached_etag(db_path)
+        try:
+            status, pack, etag = await client.fetch_brief_pack(
+                effective_key, if_none_match=local_etag, timeout_seconds=_FETCH_TIMEOUT_SECONDS
+            )
+        except BriefPackAccessDenied:
+            for key in {effective_key, project_key}:
+                cache_db_path(key, creds.api_key).unlink(missing_ok=True)
+            return False
+        except (ClientError, TimeoutError, ReclaimLLMError):
+            return False
+        if status == 304:
+            _record_validation(db_path, local_etag)
+            return False
+        if status != 200 or pack is None:
+            return False
+        rebuild_cache(db_path, {**pack, "etag": etag or pack.get("etag")})
+        return True
 
 
 def main() -> None:

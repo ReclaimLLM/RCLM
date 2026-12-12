@@ -37,6 +37,23 @@ def _cmd_recall_result(args: argparse.Namespace) -> None:
     sys.stdout.write(result.text)
 
 
+def _cmd_lookup(args: argparse.Namespace) -> None:
+    from rclm.lookup import run_lookup
+
+    status, result = run_lookup(
+        args.lookup_mode,
+        query=args.query,
+        scope=args.scope,
+        file=getattr(args, "file", None),
+        start=getattr(args, "start", None),
+        end=getattr(args, "end", None),
+    )
+    stream = sys.stderr if status == 2 else sys.stdout
+    stream.write(result)
+    if status:
+        raise SystemExit(status)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="rclm",
@@ -106,6 +123,23 @@ def main() -> None:
     recall.add_argument("--start", type=int, default=0)
     recall.add_argument("--end", type=int, default=None)
     recall.set_defaults(func=_cmd_recall_result)
+
+    lookup = subparsers.add_parser(
+        "lookup", help="Find repository paths, literal matches, or bounded source excerpts"
+    )
+    modes = lookup.add_subparsers(dest="lookup_mode", required=True)
+    files = modes.add_parser("files", help="List files by filename glob")
+    files.add_argument("query", metavar="GLOB")
+    matches = modes.add_parser("matches", help="List files containing a literal")
+    matches.add_argument("query", metavar="LITERAL")
+    excerpt = modes.add_parser("excerpt", help="Show numbered source around a literal or range")
+    excerpt.add_argument("query", metavar="LITERAL", nargs="?")
+    excerpt.add_argument("--file", help="Repository-relative path for an exact excerpt")
+    excerpt.add_argument("--start", type=int, help="First line of the excerpt (one-based)")
+    excerpt.add_argument("--end", type=int, help="Last line of the excerpt (inclusive)")
+    for mode_parser in (files, matches, excerpt):
+        mode_parser.add_argument("--scope", default=".", help="Directory relative to the repo root")
+        mode_parser.set_defaults(func=_cmd_lookup)
 
     # ─────────────────────────────────────────────────────────────────────────
 

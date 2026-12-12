@@ -126,6 +126,10 @@ class ReclaimLLMError(RuntimeError):
     """Raised when the ReclaimLLM backend request fails."""
 
 
+class BriefPackAccessDenied(ReclaimLLMError):
+    """The server explicitly rejected access to the locally cached brief pack."""
+
+
 def _load_credentials() -> Credentials:
     """Load MCP credentials, matching hook uploader precedence: env var wins over config."""
     creds = _config.resolve_credentials()
@@ -441,9 +445,9 @@ class ReclaimLLMClient:
         ):
             if resp.status == 304:
                 return 304, None, if_none_match
-            body = await resp.text()
             if resp.status in (401, 403):
-                raise ReclaimLLMError(auth.AUTH_REQUIRED_MESSAGE)
+                raise BriefPackAccessDenied(auth.AUTH_REQUIRED_MESSAGE)
+            body = await resp.text()
             if resp.status >= 400:
                 raise ReclaimLLMError(f"GET brief-pack failed ({resp.status}): {body[:200]}")
             try:
@@ -452,6 +456,8 @@ class ReclaimLLMClient:
                 raise ReclaimLLMError(
                     f"brief-pack returned non-JSON response: {body[:200]}"
                 ) from exc
+            if not isinstance(pack, dict):
+                raise ReclaimLLMError("brief-pack returned an invalid response")
             return resp.status, pack, resp.headers.get("ETag") or pack.get("etag")
 
     async def resolve_project_name(self, cwd: str) -> str | None:

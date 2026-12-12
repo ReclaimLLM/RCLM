@@ -181,6 +181,34 @@ class TestBuildPromptContextGating:
         assert "Weekly tokens digest email" in result["text"]
         assert "Files that usually change together" in result["text"]
 
+    def test_read_history_stays_in_shadow(self, seeded_cwd):
+        source = seeded_cwd / "server" / "read_only_digest.py"
+        source.parent.mkdir()
+        source.write_text("# local file\n")
+        path = source.relative_to(seeded_cwd).as_posix()
+        (seeded_cwd.parent / "external.py").write_text("# outside\n")
+        (seeded_cwd / "escape.py").symlink_to(seeded_cwd.parent / "external.py")
+        prompt = "add a weekly tokens digest email"
+        config = {"start_brief": True}
+        baseline = brief_rank.build_prompt_context(
+            str(seeded_cwd), "without-reads", prompt, config, prior_events=[]
+        )
+        assert baseline is not None
+
+        pack = _pack()
+        pack["sessions"][0]["read_paths"] = [path, "escape.py", "../external.py"]
+        brief_cache.rebuild_cache(cache_db_path("myproj", "k1"), pack)
+        with_reads = brief_rank.build_prompt_context(
+            str(seeded_cwd), "with-reads", prompt, config, prior_events=[]
+        )
+        assert with_reads == baseline
+        shadow_events = [
+            event
+            for event in session_store.read_events("with-reads")
+            if event["event_type"] == "StartBriefReadHintsShadow"
+        ]
+        assert [event["candidate_paths"] for event in shadow_events] == [[path]]
+
     def test_unrelated_prompt_does_not_inject(self, seeded_cwd):
         result = brief_rank.build_prompt_context(
             str(seeded_cwd),

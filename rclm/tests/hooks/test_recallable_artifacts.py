@@ -105,6 +105,22 @@ def test_oversized_or_failed_persistence_returns_none_and_preserves_old_manifest
     assert store.recall("session", original.handle).text == "original"
 
 
+def test_capped_read_artifact_recalls_the_exact_full_text(tmp_path):
+    store = _store(tmp_path)
+    full_text = "".join(f"line {index} " + ("x" * 40) + "\n" for index in range(1, 80))
+    reference = store.store(
+        "session-cap",
+        full_text,
+        ArtifactProvenance(provider="claude", tool_name="Read", target="src/app.py"),
+    )
+
+    assert reference is not None
+    recalled = store.recall("session-cap", reference.handle)
+    assert recalled is not None
+    assert recalled.text == full_text
+    assert recalled.complete
+
+
 def test_manifest_is_uploadable_and_cleanup_removes_session_state(tmp_path):
     store = _store(tmp_path)
     reference = store.store(

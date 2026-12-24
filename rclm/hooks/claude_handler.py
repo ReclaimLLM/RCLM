@@ -37,6 +37,7 @@ from rclm.hooks import (
     image_eviction,
     image_lifecycle,
     read_cache,
+    read_result_cap,
     result_delta,
     session_store,
     start_brief,
@@ -536,7 +537,8 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
         else None
     )
     needs_read_request = policy.enabled("range_cache") or (
-        tool_name == "Read" and policy.enabled("cross_session_outline")
+        tool_name == "Read"
+        and (policy.enabled("cross_session_outline") or policy.enabled("read_result_cap"))
     )
     if needs_read_request and request is None and tool_name in {"Read", "Bash"}:
         if tool_name == "Read":
@@ -849,6 +851,77 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
                     hook_output["updatedToolOutput"] = replacement
         except Exception:
             logger.exception("hash dedupe failed; passing through tool result")
+
+    if policy.enabled("read_result_cap"):
+        try:
+            turn = sum(1 for event in prior_events if event.get("event_type") == "PostToolUse") + 1
+            cap_state = session_store.read_read_cap_state(state_id)
+            for event in read_result_cap.detect_follow_ups(
+                cap_state,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                request=request if tool_name == "Read" else None,
+                turn=turn,
+                tool_use_id=tool_use_id,
+            ):
+                session_store.append_event(session_id, event)
+
+            prior_changed_output = "updatedToolOutput" in hook_output and (
+                hook_output.get("updatedToolOutput") is not dlp_replacement
+            )
+            if (
+                tool_name == "Read"
+                and not outline_claimed
+                and not range_claimed
+                and not delta_claimed
+                and not prior_changed_output
+            ):
+                settings = _config.read_result_cap_settings(cfg)
+                application = read_result_cap.apply_read_cap(
+                    tool_name=tool_name,
+                    tool_response=captured_response,
+                    effective_text=effective_text,
+                    request=request,
+                    settings=read_result_cap.CapSettings(
+                        tokens=int(settings["tokens"]),
+                        head_ratio=float(settings["head_ratio"]),
+                        min_saved_tokens=int(settings["min_saved_tokens"]),
+                    ),
+                    session_id=session_id,
+                    tool_input=tool_input,
+                    tool_use_id=tool_use_id,
+                    turn=turn,
+                    shadow=policy.shadow_for("read_result_cap"),
+                    store_result=context_memory.store_result,
+                )
+                if application is not None:
+                    for event in application.events:
+                        session_store.append_event(session_id, event)
+                    if application.applied and application.record is not None:
+                        session_store.write_read_cap_state(
+                            state_id,
+                            read_result_cap.remember_cap(cap_state, application.record),
+                        )
+                    if application.applied and application.replacement is not None:
+                        effective_text = application.replacement
+                        hook_output["updatedToolOutput"] = application.replacement
+                        artifact_handle = application.handle
+                        if (
+                            policy.enabled("range_cache")
+                            and request is not None
+                            and application.omitted_start_line is not None
+                            and application.omitted_end_line is not None
+                        ):
+                            cache_state = session_store.read_read_cache_state(state_id)
+                            cache_state = read_cache.forget_delivered_span(
+                                cache_state,
+                                request.path,
+                                application.omitted_start_line,
+                                application.omitted_end_line,
+                            )
+                            session_store.write_read_cache_state(state_id, cache_state)
+        except Exception:
+            logger.exception("read result cap failed; passing through tool result")
 
     try:
         context_memory.observe_tool(

@@ -4,6 +4,7 @@ image exclusion, and the H1 unresolvable path."""
 from __future__ import annotations
 
 import copy
+import json
 
 from rclm.replay.engine import replay_blob
 
@@ -17,6 +18,22 @@ def _numbered(start: int, lines: list[str]) -> str:
 
 
 class TestShellCompaction:
+    def test_json_fallback_is_counted_once_by_shell_compaction(self):
+        stdout = json.dumps({"rows": list(range(80))}, indent=6)
+        blob = _blob(
+            [
+                {
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "curl example.test"},
+                    "tool_result": {"stdout": stdout, "exit_code": 0},
+                }
+            ]
+        )
+        result = replay_blob(blob, mechanisms=("shell_compaction",))
+        assert result.calls[0].mechanism == "json_whitespace"
+        assert result.tokens_removed > 0
+        assert replay_blob(blob, mechanisms=()).tokens_removed == 0
+
     def test_compressible_command_is_shaped(self):
         # A long, repetitive generic exec output the shipped H3 filter collapses.
         stdout = "\n".join(f"line {i}" for i in range(500))

@@ -230,6 +230,27 @@ class TestAggregateMechanismSavings:
             },
         }
 
+    def test_read_result_cap_rolls_up_under_its_mechanism_name(self):
+        events = [
+            mechanism_saving_event(
+                "read_result_cap",
+                applied=False,
+                tokens_saved_estimate=800,
+                measurement_kind="measured",
+            ),
+            mechanism_saving_event(
+                "read_result_cap",
+                applied=True,
+                tokens_saved_estimate=900,
+                measurement_kind="measured",
+            ),
+        ]
+        result = aggregate_mechanism_savings(events)
+        assert result["read_result_cap"]["shadow_count"] == 1
+        assert result["read_result_cap"]["applied_count"] == 1
+        assert result["read_result_cap"]["tokens_saved_estimate"] == 1700
+        assert result["read_result_cap"]["applied_tokens_saved"] == 900
+
     def test_shadow_vs_applied_counts_separately(self):
         events = [
             mechanism_saving_event("H4_loop_breaker", applied=False, tokens_saved_estimate=100),

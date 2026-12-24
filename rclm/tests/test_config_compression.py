@@ -72,6 +72,47 @@ def test_codex_unsupported_image_rewrite_stays_observe_only():
     }
 
 
+def test_read_result_cap_defaults_off_and_ignores_org_force():
+    policy = _config.effective_hook_policy(
+        {"org_hook_policy": {"force_compression_enforcement": True}},
+        provider="claude",
+    )
+    assert policy.enabled("read_result_cap") is False
+    assert policy.mechanisms["read_result_cap"]["mode"] == "off"
+
+    enforced = _config.effective_hook_policy(
+        {
+            "read_result_cap": "enforce",
+            "org_hook_policy": {"force_compression_enforcement": True},
+        },
+        provider="claude",
+    )
+    assert enforced.mechanisms["read_result_cap"]["mode"] == "enforce"
+
+    invalid = _config.effective_hook_policy({"read_result_cap": "always"}, provider="claude")
+    assert invalid.enabled("read_result_cap") is False
+
+    observe = _config.effective_hook_policy({"read_result_cap": "observe"}, provider="claude")
+    assert observe.enabled("read_result_cap") is True
+    assert observe.shadow_for("read_result_cap") is True
+
+    forced_local = _config.effective_hook_policy(
+        {
+            "read_result_cap": "enforce",
+            "shadow_mode": True,
+        },
+        provider="claude",
+    )
+    assert forced_local.shadow_for("read_result_cap") is True
+
+    codex = _config.effective_hook_policy({"read_result_cap": "enforce"}, provider="codex")
+    assert codex.mechanisms["read_result_cap"]["mode"] == "observe"
+    assert codex.mechanisms["read_result_cap"]["supported"] is False
+
+    settings = _config.read_result_cap_settings({})
+    assert settings == {"tokens": 4000, "head_ratio": 0.7, "min_saved_tokens": 500}
+
+
 def test_codex_and_cursor_support_exec_compaction():
     config = {"compression": {"enabled": True}}
 

@@ -192,6 +192,48 @@ def test_shadow_mode_measures_without_returning_replacement(tmp_path: Path) -> N
     assert second.events[0]["applied"] is False
 
 
+def test_forget_delivered_span_removes_only_the_omitted_range(tmp_path: Path) -> None:
+    path = tmp_path / "source.py"
+    _write_lines(path, 20)
+    request = _request(tmp_path, "cat source.py")
+    first = read_cache.process_read(request, path.read_text(), {}, turn=1)
+
+    state = read_cache.forget_delivered_span(first.state, request.path, 6, 15)
+    spans = state["files"][request.path]["spans"]
+
+    assert spans == [
+        {"start": 1, "end": 5, "turn": 1},
+        {"start": 16, "end": 20, "turn": 1},
+    ]
+
+
+def test_omitted_lines_are_served_after_forget(tmp_path: Path) -> None:
+    path = tmp_path / "source.py"
+    _write_lines(path, 20)
+    full_request = _request(tmp_path, "cat source.py")
+    first = read_cache.process_read(full_request, path.read_text(), {}, turn=1)
+    state = read_cache.forget_delivered_span(first.state, full_request.path, 6, 15)
+
+    omitted_request = _request(tmp_path, "sed -n '6,15p' source.py")
+    reread = read_cache.process_read(omitted_request, _long_lines(6, 15), state, turn=2)
+
+    assert reread.replacement is None
+    assert reread.cache_hit is False
+    assert "line-6-" in _long_lines(6, 15)
+
+
+def test_next_unseen_offset_points_to_first_omitted_line(tmp_path: Path) -> None:
+    path = tmp_path / "source.py"
+    _write_lines(path, 20)
+    request = _request(tmp_path, "cat source.py")
+    first = read_cache.process_read(request, path.read_text(), {}, turn=1)
+    state = read_cache.forget_delivered_span(first.state, request.path, 6, 15)
+
+    offset, _ = read_cache.next_unseen_offset({"file_path": "source.py"}, state, cwd=str(tmp_path))
+
+    assert offset == 5
+
+
 def test_pagination_advances_to_first_unseen_line(tmp_path: Path) -> None:
     path = tmp_path / "large.py"
     _write_lines(path, 600)

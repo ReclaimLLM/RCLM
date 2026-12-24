@@ -54,6 +54,37 @@ def _local_outline_mode(cfg: dict) -> str:
     return value if value in _POLICY_MODES else "observe"
 
 
+def _local_read_result_cap_mode(cfg: dict) -> str:
+    """Local Read-result cap: off (default), observe or enforce."""
+    value = cfg.get("read_result_cap", "off")
+    return value if value in _POLICY_MODES else "off"
+
+
+def read_result_cap_settings(cfg: dict | None = None) -> dict:
+    """Return validated Read-cap limits, falling back to the v1 defaults."""
+    cfg = cfg if cfg is not None else load()
+    tokens = cfg.get("read_result_cap_tokens", 4000)
+    head_ratio = cfg.get("read_result_cap_head_ratio", 0.7)
+    min_saved = cfg.get("read_result_cap_min_saved_tokens", 500)
+    if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens < 1:
+        tokens = 4000
+    if (
+        not isinstance(head_ratio, (int, float))
+        or isinstance(head_ratio, bool)
+        or not 0 < float(head_ratio) < 1
+    ):
+        head_ratio = 0.7
+    else:
+        head_ratio = float(head_ratio)
+    if not isinstance(min_saved, int) or isinstance(min_saved, bool) or min_saved < 0:
+        min_saved = 500
+    return {
+        "tokens": tokens,
+        "head_ratio": head_ratio,
+        "min_saved_tokens": min_saved,
+    }
+
+
 def effective_hook_policy(
     cfg: dict | None = None, *, provider: str | None = None
 ) -> EffectiveHookPolicy:
@@ -78,21 +109,33 @@ def effective_hook_policy(
         "range_cache": bool(cfg.get("read_cache", False)),
         "image_downscale": bool(cfg.get("image_lifecycle", False)),
         "cross_session_outline": _local_outline_mode(cfg) != "off",
+        "read_result_cap": _local_read_result_cap_mode(cfg) != "off",
     }
     # Lossy mechanisms that must be opted into explicitly: they default to
     # observe and are not switched on by force_compression_enforcement.
-    explicit_enforce = {"cross_session_outline": _local_outline_mode(cfg)}
+    explicit_enforce = {
+        "cross_session_outline": _local_outline_mode(cfg),
+        "read_result_cap": _local_read_result_cap_mode(cfg),
+    }
     mechanisms: dict[str, dict[str, object]] = {}
     unsupported = {
         # Current Codex hooks support PreToolUse.updatedInput and model-visible
         # PostToolUse feedback replacement. Binary image replacement still has
         # no supported non-text contract.
-        # The cross-session outline replaces native Read output, which only the
-        # Claude handler wires up today.
-        "codex": {"image_downscale", "cross_session_outline"},
-        "cursor": {"image_downscale", "cross_session_outline"},
-        "gemini": {"exec_compaction", "test_filter", "image_downscale", "cross_session_outline"},
-        "copilot": {"image_downscale", "cross_session_outline"},
+        # The cross-session outline and Read-result cap replace native Read
+        # output, which only the Claude handler wires up today.
+        "codex": {"image_downscale", "cross_session_outline", "read_result_cap"},
+        "cursor": {"image_downscale", "cross_session_outline", "read_result_cap"},
+        "gemini": {
+            "exec_compaction",
+            "test_filter",
+            "image_downscale",
+            "cross_session_outline",
+            "read_result_cap",
+        },
+        "copilot": {"image_downscale", "cross_session_outline", "read_result_cap"},
+        "antigravity": {"read_result_cap"},
+        "openclaw": {"read_result_cap"},
     }.get(provider or "", set())
     for name, enabled in local_enabled.items():
         supported = name not in unsupported

@@ -94,6 +94,42 @@ def test_analytics_split_combined_transform_savings_without_changing_total() -> 
     )
 
 
+def test_shell_json_keeps_literal_spelling_order_and_duplicate_keys():
+    row = r'{"k": "a  b \" \\ \u000a", "k": 1.234567890123456789e-9}'
+    body = "[\n" + ",\n".join(" " * 16 + row for _ in range(35)) + "\n]"
+    decision = compact_tool_result(
+        "Bash", {"command": "curl example.test"}, {"stdout": body, "exit_code": 0}
+    )
+    assert decision is not None
+    assert decision.mechanism == "json_whitespace"
+    compact_row = r'{"k":"a  b \" \\ \u000a","k":1.234567890123456789e-9}'
+    expected = "[" + ",".join([compact_row] * 35) + "]"
+    assert decision.structured_replacement == {"stdout": expected, "exit_code": 0}
+
+
+def test_json_fallback_skips_files_errors_and_incomplete_results():
+    body = json.dumps({"rows": list(range(40))}, indent=12)
+    assert compact_tool_result("Read", {}, body) is None
+    assert compact_tool_result("Bash", {"command": "cat data.json"}, body) is None
+    assert compact_tool_result("Bash", {}, {"stdout": body, "exit_code": 1}) is None
+    assert compact_tool_result("Bash", {}, body[:-1]) is None
+    assert compact_tool_result("Bash", {}, body + "\nwarning") is None
+    assert compact_tool_result("Bash", {}, body.replace("39", "NaN")) is None
+    assert (
+        compact_tool_result("Bash", {}, body.replace('"rows"', '"status": "error", "rows"')) is None
+    )
+    assert compact_tool_result("Bash", {}, " " * 256_000 + body) is None
+    assert compact_tool_result("Bash", {}, '{"a": 1,\n "b": 2}') is None
+
+
+def test_completed_exec_keeps_wrapper_around_minified_json():
+    prefix = "Script completed\nWall time 0.1 seconds\nOutput:\n"
+    data = {"rows": list(range(40))}
+    decision = compact_tool_result("exec", {}, prefix + json.dumps(data, indent=12))
+    assert decision is not None
+    assert decision.compressed_text == prefix + json.dumps(data, separators=(",", ":"))
+
+
 def test_preserves_structured_result_metadata():
     response = {
         "stdout": _large_output(),

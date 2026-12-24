@@ -169,6 +169,10 @@ def compact_tool_result(
         return decision
     steps = minify(decision.compressed_text if decision else envelope.text)
     if not steps:
+        if decision is None and tool_family(tool_name) == "shell":
+            replacement = _compact_shell_json(envelope.text)
+            if replacement is not None:
+                return decision_from_replacement(envelope, replacement, mechanism="json_whitespace")
         return decision
     savings_steps = (*(decision.savings_steps if decision else ()),) + tuple(
         SavingsStep(mechanism, before, after) for mechanism, before, after in steps
@@ -486,6 +490,37 @@ _POLL_TEST_SNIFFS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("go test", re.compile(r"^(?:ok|FAIL)\s+\S+\s+[\d.]+s\b", re.MULTILINE)),
 )
 _POLL_OUTPUT_MARKER = "Output:\n"
+_JSON_STRING_OR_SPACE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[ \t\r\n]+')
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-JSON number: {value}")
+
+
+def _compact_shell_json(text: str) -> str | None:
+    """Remove formatting from complete JSON, preserving even duplicate keys and number spelling."""
+    if not 512 <= len(text) <= 256_000:
+        return None
+    prefix = ""
+    body = text
+    if text.startswith("Script completed\n"):
+        header, marker, body = text.partition(_POLL_OUTPUT_MARKER)
+        prefix = header + marker
+    # A few lines with deep indentation can save many characters but very few tokens.
+    if not body.lstrip().startswith(("{", "[")) or body.strip().count("\n") < 32:
+        return None
+    try:
+        parsed = json.loads(body, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return None
+    if _is_error_result(parsed):
+        return None
+    # Re-serializing the parsed object would round decimals and discard duplicate keys.
+    compact = _JSON_STRING_OR_SPACE.sub(
+        lambda match: match[0] if match[0].startswith('"') else "", body
+    )
+    # Leave room for the live hook's recall handle.
+    return prefix + compact if len(body) - len(compact) >= 512 else None
 
 
 def _compact_polled_test_output(text: str) -> str | None:

@@ -3,6 +3,32 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [v0.1.40] — 2026-12-24
+
+### Added
+
+- Added an opt-in Claude Read result cap that keeps head and tail lines of large native Read results, inserts an omitted-range marker, and stores the full text for later recall (`rclm/hooks/read_result_cap.py`, `rclm/hooks/claude_handler.py`)
+- Added `read_result_cap` config with `off`/`observe`/`enforce`, defaulting to off, plus `read_result_cap_tokens`, `read_result_cap_head_ratio`, and `read_result_cap_min_saved_tokens` (`rclm/_config.py`)
+- Added per-context Read-cap state files, cleared on compaction, session cleanup, and stale sidecar prune (`rclm/hooks/session_store.py`)
+- Added `forget_delivered_span` so a capped first read does not mark omitted lines as already seen by the range cache (`rclm/hooks/read_cache.py`)
+- Added `ReadCapFollowUp` events for later omitted-range re-reads and Bash commands that contain an applied artifact handle (`rclm/hooks/read_result_cap.py`)
+
+### Changed
+
+- Claude PostToolUse now builds a native Read request when the Read cap is enabled, even if range cache and cross-session outline are off (`rclm/hooks/claude_handler.py`)
+- Marked `read_result_cap` unsupported on Codex, Cursor, Gemini, Copilot, Antigravity, and OpenClaw, and kept org `force_compression_enforcement` from turning the cap on (`rclm/_config.py`)
+
+### Security
+
+- Capped Read artifacts store the DLP-scrubbed text, and DLP-withheld results skip the cap (`rclm/hooks/read_result_cap.py`, `rclm/hooks/claude_handler.py`)
+
+### Performance
+
+- Added JSON whitespace compaction for complete shell JSON when other minifiers do not apply, preserving duplicate keys and number spelling (`rclm/hooks/tool_result_transform.py`)
+- Large native Read results can now be shortened on first delivery so later prompt-cache reads stay smaller (`rclm/hooks/read_result_cap.py`)
+
+---
+
 ## [v0.1.39] — 2026-12-12
 
 ### Added

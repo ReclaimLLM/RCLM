@@ -163,6 +163,23 @@ def atomic_private_write(destination: Path, contents: str) -> None:
     _atomic_private_write(destination, contents)
 
 
+def _read_cap_path(session_id: str) -> Path:
+    return _SESSIONS_DIR / f"{session_id}.readcap.json"
+
+
+def read_read_cap_state(session_id: str) -> dict:
+    try:
+        data = json.loads(_read_cap_path(session_id).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def write_read_cap_state(session_id: str, state: dict) -> None:
+    """Persist applied Read-cap records for one context window."""
+    _atomic_private_write(_read_cap_path(session_id), json.dumps(state, separators=(",", ":")))
+
+
 def _outline_path(session_id: str) -> Path:
     return _SESSIONS_DIR / f"{session_id}.outline.json"
 
@@ -209,6 +226,7 @@ def reset_context_reference_state(session_id: str) -> None:
         _result_delta_path(session_id),
         _dedupe_path(session_id),
         _outline_path(session_id),
+        _read_cap_path(session_id),
     ):
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
@@ -292,6 +310,7 @@ def prune_stale_sidecars(*, max_age_s: int = _ORPHANED_SIDECAR_MAX_AGE_S) -> Non
         "*.resultdelta.json",
         "*.transcriptcursor.json",
         "*.outline.json",
+        "*.readcap.json",
         "*.startbrief.json",
         "*.cursorturn.json",
         "*.marker",
@@ -356,6 +375,8 @@ def cleanup(session_id: str) -> None:
         _transcript_cursor_path(session_id).unlink()
     with contextlib.suppress(FileNotFoundError):
         _outline_path(session_id).unlink()
+    with contextlib.suppress(FileNotFoundError):
+        _read_cap_path(session_id).unlink()
     # Subagent contexts keep their own reference state (see claude_handler).
     for path in _SESSIONS_DIR.glob(f"{glob.escape(session_id)}.agent-*"):
         with contextlib.suppress(OSError):

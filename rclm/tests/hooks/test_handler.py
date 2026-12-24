@@ -1331,6 +1331,301 @@ def test_read_cache_isolates_subagent_context(monkeypatch, tmp_path, capsys):
     assert not list((tmp_path / "sessions").glob("sid-agents.agent-*"))
 
 
+def _cap_lines(count=250, width=80):
+    return "".join(f"line-{line}-" + ("x" * width) + "\n" for line in range(1, count + 1))
+
+
+def _configure_cap(monkeypatch, tmp_path, **config):
+    from rclm import _config
+    from rclm.hooks import session_store
+
+    monkeypatch.setattr(session_store, "_SESSIONS_DIR", tmp_path / "sessions")
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config))
+    monkeypatch.setattr(_config, "CONFIG_PATH", config_path)
+
+
+def test_read_result_cap_off_by_default(monkeypatch, tmp_path, capsys):
+    from rclm.hooks import session_store
+
+    _configure_cap(monkeypatch, tmp_path)
+    target = tmp_path / "large.py"
+    content = _cap_lines()
+    target.write_text(content)
+    _run_handler("PostToolUse", _read_payload("sid-cap-off", target, content), monkeypatch)
+
+    assert capsys.readouterr().out == ""
+    events = session_store.read_events("sid-cap-off")
+    assert not any(event.get("mechanism") == "read_result_cap" for event in events)
+
+
+def test_read_result_cap_shadow_records_without_output(monkeypatch, tmp_path, capsys):
+    from rclm.hooks import session_store
+
+    _configure_cap(monkeypatch, tmp_path, read_result_cap="observe")
+    target = tmp_path / "large.py"
+    content = _cap_lines()
+    target.write_text(content)
+    payload = _read_payload("sid-cap-shadow", target, content)
+    payload["tool_response"] = _native_read_response(target, content)
+    _run_handler("PostToolUse", payload, monkeypatch)
+
+    assert capsys.readouterr().out == ""
+    events = session_store.read_events("sid-cap-shadow")
+    saving = next(event for event in events if event.get("mechanism") == "read_result_cap")
+    assert saving["applied"] is False
+    transform = next(
+        event for event in events if event.get("compression_strategy") == "read_result_cap"
+    )
+    assert transform["applied"] is False
+
+
+def test_read_result_cap_enforce_writes_structured_file_content(monkeypatch, tmp_path, capsys):
+    from rclm.hooks import session_store
+
+    _configure_cap(monkeypatch, tmp_path, read_result_cap="enforce")
+    target = tmp_path / "large.py"
+    content = _cap_lines()
+    target.write_text(content)
+    payload = _read_payload("sid-cap-enforce", target, content)
+    payload["tool_response"] = _native_read_response(target, content)
+    _run_handler("PostToolUse", payload, monkeypatch)
+
+    output = json.loads(capsys.readouterr().out)
+    validate(instance=output, schema=CLAUDE_POST_TOOL_USE_OUTPUT_SCHEMA)
+    updated = output["hookSpecificOutput"]["updatedToolOutput"]
+    assert updated["file"]["content"].startswith("line-1-")
+    assert "omitted by read cap" in updated["file"]["content"]
+    assert "rclm://artifact/sha256/" in updated["file"]["content"]
+    events = session_store.read_events("sid-cap-enforce")
+    post = next(event for event in events if event.get("event_type") == "PostToolUse")
+    assert post["tool_response"]["file"]["content"] == content
+
+
+def test_read_result_cap_skips_range_cache_hit(monkeypatch, tmp_path, capsys):
+    _configure_cap(monkeypatch, tmp_path, read_cache=True, read_result_cap="enforce")
+    target = tmp_path / "large.py"
+    content = _cap_lines()
+    target.write_text(content)
+    payload = _read_payload("sid-cap-hit", target, content)
+    payload["tool_response"] = _native_read_response(target, content)
+    _run_handler("PostToolUse", payload, monkeypatch)
+    capsys.readouterr()
+
+    _run_handler("PostToolUse", payload, monkeypatch)
+    output = json.loads(capsys.readouterr().out)
+    updated = output["hookSpecificOutput"]["updatedToolOutput"]
+    assert "unchanged since turn" in updated["file"]["content"]
+    assert "omitted by read cap" not in updated["file"]["content"]
+
+
+def test_read_result_cap_skips_outline_replacement(monkeypatch, tmp_path, capsys):
+    from rclm.hooks import cross_session_outline
+
+    _configure_cap(
+        monkeypatch,
+        tmp_path,
+        read_cache=True,
+        read_result_cap="enforce",
+        cross_session_outline="enforce",
+    )
+    monkeypatch.setattr(cross_session_outline, "_STORE_ROOT", tmp_path / "project_reads")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    body = "".join(
+        f"    step_{n} = transform(event, {n})  # normalise field {n}\n" for n in range(10)
+    )
+    content = "import os\n\n\n" + "\n".join(
+        f"def handler_{i}(event):\n{body}    return event\n" for i in range(40)
+    )
+    target = repo / "service.py"
+    target.write_text(content)
+    first = _read_payload("sid-cap-outline-a", target, content)
+    first["cwd"] = str(repo)
+    first["tool_response"] = _native_read_response(target, content)
+    _run_handler("PostToolUse", first, monkeypatch)
+    capsys.readouterr()
+
+    second = _read_payload("sid-cap-outline-b", target, content)
+    second["cwd"] = str(repo)
+    second["tool_response"] = _native_read_response(target, content)
+    _run_handler("PostToolUse", second, monkeypatch)
+    output = json.loads(capsys.readouterr().out)
+    rendered = output["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+    assert rendered.startswith("[RCLM] service.py (")
+    assert "omitted by read cap" not in rendered
+
+
+def test_read_result_cap_omitted_reread_is_not_an_unchanged_stub(monkeypatch, tmp_path, capsys):
+    from rclm.hooks import session_store
+
+    _configure_cap(monkeypatch, tmp_path, read_cache=True, read_result_cap="enforce")
+    target = tmp_path / "large.py"
+    content = _cap_lines()
+    target.write_text(content)
+    first = _read_payload("sid-cap-reread", target, content)
+    first["tool_response"] = _native_read_response(target, content)
+    _run_handler("PostToolUse", first, monkeypatch)
+    first_out = json.loads(capsys.readouterr().out)
+    capped = first_out["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+    marker = next(line for line in capped.splitlines() if "omitted by read cap" in line)
+    omitted_start = int(marker.split("Lines ", 1)[1].split("-", 1)[0])
+    omitted_end = int(marker.split("-", 1)[1].split(" of ", 1)[0])
+
+    window = "".join(content.splitlines(keepends=True)[omitted_start - 1 : omitted_end])
+    second = _read_payload(
+        "sid-cap-reread",
+        target,
+        window,
+        offset=omitted_start - 1,
+        limit=omitted_end - omitted_start + 1,
+    )
+    second["tool_use_id"] = "tool-cap-reread-2"
+    second["tool_response"] = _native_read_response(target, window)
+    _run_handler("PostToolUse", second, monkeypatch)
+    second_text = capsys.readouterr().out
+    if second_text:
+        updated = json.loads(second_text)["hookSpecificOutput"]["updatedToolOutput"]
+        rendered = updated["file"]["content"] if isinstance(updated, dict) else updated
+        assert "unchanged since turn" not in rendered
+        assert f"line-{omitted_start}-" in rendered
+    else:
+        assert f"line-{omitted_start}-" in window
+
+    events = session_store.read_events("sid-cap-reread")
+    follow = [event for event in events if event.get("event_type") == "ReadCapFollowUp"]
+    assert follow
+    assert follow[-1]["kind"] == "omitted_range_reread"
+
+
+def test_read_result_cap_resets_after_compaction(monkeypatch, tmp_path, capsys):
+    from rclm.hooks import session_store
+
+    _configure_cap(monkeypatch, tmp_path, read_result_cap="enforce")
+    target = tmp_path / "large.py"
+    content = _cap_lines()
+    target.write_text(content)
+    transcript_path = tmp_path / "transcript.jsonl"
+    transcript_path.write_text("{}\n")
+    payload = _read_payload("sid-cap-compact", target, content)
+    payload["tool_response"] = _native_read_response(target, content)
+    payload["transcript_path"] = str(transcript_path)
+    _run_handler("PostToolUse", payload, monkeypatch)
+    capsys.readouterr()
+    assert session_store.read_read_cap_state("sid-cap-compact").get("caps")
+
+    with transcript_path.open("a") as handle:
+        handle.write(json.dumps({"type": "system", "subtype": "compact_boundary"}) + "\n")
+    _run_handler("PostToolUse", payload, monkeypatch)
+    capsys.readouterr()
+    state = session_store.read_read_cap_state("sid-cap-compact")
+    assert len(state.get("caps") or []) == 1
+    assert state["caps"][0]["turn"] == 2
+
+
+def test_read_result_cap_isolates_subagent_records(monkeypatch, tmp_path, capsys):
+    from rclm.hooks import session_store
+
+    _configure_cap(monkeypatch, tmp_path, read_result_cap="enforce")
+    target = tmp_path / "large.py"
+    content = _cap_lines()
+    target.write_text(content)
+    parent = _read_payload("sid-cap-agents", target, content)
+    parent["tool_response"] = _native_read_response(target, content)
+    _run_handler("PostToolUse", parent, monkeypatch)
+    capsys.readouterr()
+
+    subagent = dict(parent, agent_id="agent/one", tool_use_id="tool-subagent")
+    _run_handler("PostToolUse", subagent, monkeypatch)
+    capsys.readouterr()
+
+    parent_state = session_store.read_read_cap_state("sid-cap-agents")
+    child_state = session_store.read_read_cap_state("sid-cap-agents.agent-agent_one")
+    assert len(parent_state.get("caps") or []) == 1
+    assert len(child_state.get("caps") or []) == 1
+    events = session_store.read_events("sid-cap-agents")
+    assert not any(event.get("event_type") == "ReadCapFollowUp" for event in events)
+
+
+def test_read_result_cap_stores_only_dlp_scrubbed_text(monkeypatch, tmp_path, capsys):
+    from rclm.hooks import context_memory, dlp
+
+    _configure_cap(monkeypatch, tmp_path, read_result_cap="enforce", dlp=True)
+    monkeypatch.setattr(
+        dlp,
+        "maybe_redact_value",
+        lambda value, cwd, **kwargs: (
+            {
+                **value,
+                "file": {
+                    **value["file"],
+                    "content": value["file"]["content"].replace("secret-token", "[REDACTED:TOKEN]"),
+                },
+            }
+            if isinstance(value, dict) and isinstance(value.get("file"), dict)
+            else None
+        ),
+    )
+    target = tmp_path / "large.py"
+    content = _cap_lines().replace("line-1-", "token=secret-token line-1-", 1)
+    target.write_text(content)
+    payload = _read_payload("sid-cap-dlp", target, content)
+    payload["tool_response"] = _native_read_response(target, content)
+    _run_handler("PostToolUse", payload, monkeypatch)
+    output = json.loads(capsys.readouterr().out)
+    rendered = output["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+    assert "secret-token" not in rendered
+
+    handle = next(
+        part.split("handle=", 1)[1] for part in rendered.split() if part.startswith("handle=")
+    )
+    recalled = context_memory._artifacts().recall("sid-cap-dlp", handle)
+    assert recalled is not None
+    assert "secret-token" not in recalled.text
+    assert "[REDACTED:TOKEN]" in recalled.text
+
+
+def test_read_result_cap_follow_up_event_on_omitted_reread(monkeypatch, tmp_path, capsys):
+    from rclm.hooks import session_store
+
+    _configure_cap(monkeypatch, tmp_path, read_result_cap="enforce")
+    target = tmp_path / "large.py"
+    content = _cap_lines()
+    target.write_text(content)
+    first = _read_payload("sid-cap-follow", target, content)
+    first["tool_response"] = _native_read_response(target, content)
+    _run_handler("PostToolUse", first, monkeypatch)
+    capsys.readouterr()
+
+    events = session_store.read_events("sid-cap-follow")
+    transform = next(
+        event for event in events if event.get("compression_strategy") == "read_result_cap"
+    )
+    omitted_start = transform["omitted_start_line"]
+    omitted_end = transform["omitted_end_line"]
+    window = "".join(content.splitlines(keepends=True)[omitted_start - 1 : omitted_end])
+    second = _read_payload(
+        "sid-cap-follow",
+        target,
+        window,
+        offset=omitted_start - 1,
+        limit=omitted_end - omitted_start + 1,
+    )
+    second["tool_use_id"] = "tool-cap-follow-2"
+    second["tool_response"] = _native_read_response(target, window)
+    _run_handler("PostToolUse", second, monkeypatch)
+
+    follow = [
+        event
+        for event in session_store.read_events("sid-cap-follow")
+        if event.get("event_type") == "ReadCapFollowUp"
+    ]
+    assert follow[-1]["kind"] == "omitted_range_reread"
+    assert follow[-1]["file_path"] == "large.py"
+    assert follow[-1]["turns_since_cap"] == 1
+
+
 # ---------------------------------------------------------------------------
 # Stop
 # ---------------------------------------------------------------------------

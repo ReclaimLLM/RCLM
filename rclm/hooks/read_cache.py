@@ -355,6 +355,32 @@ def apply_range_cache(
     )
 
 
+def forget_delivered_span(state: dict, path: str, start_line: int, end_line: int) -> dict:
+    """Drop a line range the model did not receive, keeping the surrounding spans."""
+    state = _normalise_state(state)
+    if not isinstance(path, str) or not path or start_line > end_line:
+        return state
+    entry = state["files"].get(path)
+    if not isinstance(entry, dict):
+        return state
+    kept: list[dict[str, int]] = []
+    for span in entry.get("spans", []):
+        if not isinstance(span, dict) or not {"start", "end", "turn"} <= span.keys():
+            continue
+        span_start = int(span["start"])
+        span_end = int(span["end"])
+        turn = int(span["turn"])
+        if span_end < start_line or span_start > end_line:
+            kept.append({"start": span_start, "end": span_end, "turn": turn})
+            continue
+        if span_start < start_line:
+            kept.append({"start": span_start, "end": start_line - 1, "turn": turn})
+        if span_end > end_line:
+            kept.append({"start": end_line + 1, "end": span_end, "turn": turn})
+    entry["spans"] = kept
+    return state
+
+
 def next_unseen_offset(tool_input: dict, state: dict, *, cwd: str) -> tuple[int | None, dict]:
     """Return a zero-based offset for the first unseen line of a native Read file."""
     try:

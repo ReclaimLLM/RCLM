@@ -19,6 +19,11 @@ gets tokenized and is also what the mechanisms operate on. Where it can't
 replay falls back to a full serialization of the captured result — still
 counted, but never mechanism-eligible.
 
+Claude Code's structured Edit/Write results are the exception: the capture
+holds bookkeeping (`originalFile`, `structuredPatch`, the written `content`)
+that the model never receives. They are counted as the one-line confirmation
+Claude Code actually returns, and are never mechanism-eligible.
+
 `is_reachable` marks whether some selected mechanism actually looked at a
 call's tool type at all (regardless of whether it found anything to reduce).
 It is set per call by whichever `_try_*` function produced the best record,
@@ -190,6 +195,20 @@ _EXTRA_EDIT_NAMES = frozenset({"write", "multiedit", "notebookedit"})
 
 def _is_edit_call(tool_name: str) -> bool:
     return tool_family(tool_name) == "edit" or normalized_tool_name(tool_name) in _EXTRA_EDIT_NAMES
+
+
+def _claude_edit_confirmation(tool_name: str, tool_response: object) -> str | None:
+    """Model-visible text for a structured Claude Code Edit/Write result."""
+    if not _is_edit_call(tool_name) or not isinstance(tool_response, dict):
+        return None
+    path = tool_response.get("filePath")
+    if not isinstance(path, str) or not (
+        "originalFile" in tool_response or "structuredPatch" in tool_response
+    ):
+        return None
+    if tool_response.get("type") == "create":
+        return f"File created successfully at: {path}"
+    return f"The file {path} has been updated successfully."
 
 
 def _split_read(
@@ -501,6 +520,18 @@ def replay_blob(blob: dict, mechanisms: tuple[Mechanism, ...] = ALL_MECHANISMS) 
                     is_reachable=False,
                 )
             )
+            continue
+
+        confirmation = _claude_edit_confirmation(tool_name, tool_response)
+        if confirmation is not None:
+            # The live hook still registers Write's `content` for dedupe, so a
+            # later identical result is a real hit; this call itself saves nothing.
+            envelope = extract_tool_text_envelope(tool_name, tool_response)
+            if envelope is not None and "hash_dedupe" in mechanisms:
+                _, dedupe_state, _ = dedupe.maybe_dedupe(
+                    envelope.text, dedupe_state, tool_name=tool_name, turn=turn
+                )
+            result.calls.append(_uncovered_from_full_text(index, tool_name, confirmation))
             continue
 
         envelope = extract_tool_text_envelope(tool_name, tool_response)

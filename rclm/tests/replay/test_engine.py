@@ -69,6 +69,80 @@ class TestShellCompaction:
         assert result.calls[0].mechanism is None
 
 
+class TestClaudeEditWriteDenominator:
+    """Structured Edit/Write captures count as the confirmation the model sees."""
+
+    _BIG = "x = 1\n" * 2000
+
+    def _structured_edit(self) -> dict:
+        return {
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "/repo/a.py", "old_string": "x", "new_string": "y"},
+            "tool_result": {
+                "filePath": "/repo/a.py",
+                "oldString": "x",
+                "newString": "y",
+                "originalFile": self._BIG,
+                "structuredPatch": [{"lines": ["-x", "+y"]}],
+                "userModified": False,
+                "replaceAll": False,
+            },
+        }
+
+    def test_edit_counts_confirmation_not_original_file(self):
+        structured = replay_blob(_blob([self._structured_edit()]))
+        string_form = replay_blob(
+            _blob(
+                [
+                    {
+                        **self._structured_edit(),
+                        "tool_result": "The file /repo/a.py has been updated successfully.",
+                    }
+                ]
+            )
+        )
+        assert structured.text_result_tokens == string_form.text_result_tokens < 20
+        assert structured.calls[0].classification == "uncovered"
+        assert structured.tokens_removed == 0
+
+    def _structured_write(self, content: str) -> dict:
+        return {
+            "tool_name": "Write",
+            "tool_input": {"file_path": "/repo/b.py", "content": content},
+            "tool_result": {
+                "type": "create",
+                "filePath": "/repo/b.py",
+                "content": content,
+                "originalFile": None,
+                "structuredPatch": [],
+                "userModified": False,
+            },
+        }
+
+    def test_write_counts_confirmation_and_saves_nothing_itself(self):
+        write = self._structured_write(self._BIG)
+        result = replay_blob(_blob([write, copy.deepcopy(write)]))
+        assert result.text_result_tokens < 40
+        assert result.tokens_removed == 0
+        assert all(call.mechanism is None for call in result.calls)
+
+    def test_write_content_still_seeds_dedupe_like_the_live_hook(self):
+        content = "\n".join(f"value_{i} = {i}" for i in range(400))
+        cat = {
+            "tool_name": "Bash",
+            "tool_input": {"command": "cat /repo/b.py"},
+            "tool_result": {"stdout": content, "stderr": ""},
+        }
+        result = replay_blob(
+            _blob([self._structured_write(content), cat]), mechanisms=("hash_dedupe",)
+        )
+        assert result.calls[1].mechanism == "hash_dedupe"
+
+    def test_unrecognized_edit_dict_still_uses_full_serialization(self):
+        blob = _blob([{"tool_name": "Edit", "tool_input": {}, "tool_result": {"success": True}}])
+        assert replay_blob(blob).text_result_tokens > 0
+
+
 class TestImageExclusion:
     def test_recognized_mcp_image_block_excluded_from_denominator(self):
         blob = _blob(

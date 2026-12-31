@@ -61,7 +61,7 @@ def apply_filter(command: str, stdout: str, stderr: str, *, exit_code: int = 0) 
     max_chars = int(compression["test_filter_max_chars"])
     filtered = (
         filter_test(command, combined, exit_code=exit_code, max_chars=max_chars)
-        if compression["test_filter"]
+        if _config.effective_hook_policy().enabled("test_filter")
         else None
     )
     if filtered is not None:

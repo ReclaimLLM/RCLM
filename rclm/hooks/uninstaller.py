@@ -73,6 +73,7 @@ def _parse_flags() -> argparse.Namespace:
         help="Target OpenClaw plugin hooks",
     )
     parser.add_argument("--cursor", action="store_true", help="Target Cursor hooks.json")
+    parser.add_argument("--grok", action="store_true", help="Target Grok CLI native hooks")
     parser.add_argument("--antigravity", action="store_true", help="Target Antigravity hooks.json")
     parser.add_argument("--copilot", action="store_true", help="Target Copilot hooks (VS Code)")
     parser.add_argument("--vscode", action="store_true", help="Alias for --copilot")
@@ -253,6 +254,45 @@ def _uninstall_codex(path: Path) -> None:
         print(f"Restored original Codex statusline in {config_path}.")
 
 
+def _uninstall_grok(use_global: bool) -> None:
+    """Remove native Grok hooks and restore any config edit made at install time."""
+    from rclm.hooks.grok_support import (
+        grok_home,
+        restore_cursor_hook_entries,
+        restore_cursor_hook_scan,
+    )
+
+    path = (
+        grok_home() / "hooks" / "rclm.json" if use_global else Path(".grok") / "hooks" / "rclm.json"
+    )
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            print(
+                f"Warning: {path} contains invalid JSON — cannot safely modify it.",
+                file=sys.stderr,
+            )
+            data = None
+        if isinstance(data, dict):
+            updated, count = _remove_from_settings(data)
+            if count and not updated.get("hooks"):
+                path.unlink()
+                print(f"Removed {path}.")
+            elif count:
+                _write_json(path, updated)
+                print(f"Removed {count} rclm hook entr{'y' if count == 1 else 'ies'} from {path}.")
+            else:
+                print(f"No rclm hooks found in {path}.")
+    else:
+        print(f"Nothing to do — {path} does not exist.")
+    if use_global:
+        config_path = grok_home() / "config.toml"
+        restore_cursor_hook_scan(config_path)
+        restore_cursor_hook_entries(config_path)
+        print(f"Restored Grok hook settings in {config_path}.")
+
+
 def _uninstall_cursor(path: Path) -> None:
     """Remove direct command entries from Cursor's event-keyed hooks object."""
     if not path.exists():
@@ -386,18 +426,28 @@ def main() -> None:
 
     providers = [
         p
-        for p in ("claude", "gemini", "codex", "cursor", "antigravity", "openclaw", "copilot")
+        for p in (
+            "claude",
+            "gemini",
+            "codex",
+            "cursor",
+            "grok",
+            "antigravity",
+            "openclaw",
+            "copilot",
+        )
         if getattr(args, p) or (p == "copilot" and getattr(args, "vscode", False))
     ]
     if not providers:
         providers = (
-            ["claude", "gemini", "codex", "cursor", "antigravity", "copilot"]
+            ["claude", "gemini", "codex", "cursor", "grok", "antigravity", "copilot"]
             if args.local
             else [
                 "claude",
                 "gemini",
                 "codex",
                 "cursor",
+                "grok",
                 "antigravity",
                 "openclaw",
                 "copilot",
@@ -443,6 +493,8 @@ def main() -> None:
                 else Path(".cursor") / "hooks.json"
             )
             _uninstall_cursor(path)
+        elif provider == "grok":
+            _uninstall_grok(use_global)
         elif provider == "antigravity":
             path = (
                 Path.home() / ".gemini" / "config" / "hooks.json"

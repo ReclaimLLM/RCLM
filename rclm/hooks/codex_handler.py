@@ -593,12 +593,7 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
             logger.exception("tool-result compaction failed; passing through tool result")
 
     compression = _config.compression_config(cfg)
-    if (
-        policy.enabled("hash_dedupe")
-        and compression["dedupe"]
-        and not range_claimed
-        and not delta_claimed
-    ):
+    if policy.enabled("hash_dedupe") and not range_claimed and not delta_claimed:
         shadow = policy.shadow_for("hash_dedupe")
         try:
             state = session_store.read_dedupe_state(session_id)

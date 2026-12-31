@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from rclm import _config
 from rclm.hooks import updater
@@ -96,3 +96,42 @@ def test_run_session_end_update_skips_existing_lock(tmp_path, monkeypatch):
     updater.run_session_end_update()
 
     assert lock_path.exists()
+
+
+def _ago(hours: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+
+
+def test_failed_attempt_retries_after_an_hour_but_not_sooner(tmp_path, monkeypatch):
+    monkeypatch.setattr(_config, "CONFIG_PATH", tmp_path / "config.json")
+    now = datetime.now(timezone.utc)
+    _config.patch(last_session_end_update_attempt=_ago(0.5))
+    assert updater._session_end_attempt_is_recent(_config.load(), now) is True
+    _config.patch(last_session_end_update_attempt=_ago(2))
+    assert updater._session_end_attempt_is_recent(_config.load(), now) is False
+
+
+def test_successful_attempt_waits_a_full_day(tmp_path, monkeypatch):
+    monkeypatch.setattr(_config, "CONFIG_PATH", tmp_path / "config.json")
+    now = datetime.now(timezone.utc)
+    _config.patch(last_session_end_update_attempt=_ago(5), last_session_end_update_success=_ago(5))
+    assert updater._session_end_attempt_is_recent(_config.load(), now) is True
+    _config.patch(
+        last_session_end_update_attempt=_ago(25), last_session_end_update_success=_ago(25)
+    )
+    assert updater._session_end_attempt_is_recent(_config.load(), now) is False
+
+
+def test_run_records_success_only_on_clean_exit(tmp_path, monkeypatch):
+    from rclm import update
+
+    monkeypatch.setattr(_config, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(
+        updater, "_session_end_paths", lambda: (tmp_path / "u.lock", tmp_path / "u.log")
+    )
+    monkeypatch.setattr(update, "main", lambda: (_ for _ in ()).throw(SystemExit(1)))
+    updater.run_session_end_update()
+    assert "last_session_end_update_success" not in _config.load()
+    monkeypatch.setattr(update, "main", lambda: None)
+    updater.run_session_end_update()
+    assert _config.load()["last_session_end_update_success"]

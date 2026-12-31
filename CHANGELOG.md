@@ -3,6 +3,46 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [v0.1.41] — 2026-12-30
+
+### Added
+
+- Org-controlled per-mechanism compression modes (`off`/`observe`/`enforce`) with an optional `allow_member_overrides` flag; members set local modes with `rclm compression show|set|reset` (`rclm/cli.py`, `rclm/_config.py`)
+- MCP tool profiles `runtime` (default), `analytics` and `full`, chosen with `rclm mcp --profile` or `RCLM_MCP_PROFILE`; the installer writes `--profile runtime` into MCP client configs (`rclm/mcp_server.py`, `rclm/mcp_install.py`, `rclm/cli.py`)
+- MCP tools `team_file_brief`, `who_touched_this` and `lookup_error_signature` with hard output-token caps (`rclm/mcp_server.py`)
+- One-time notice at the next Claude or Antigravity session start after a background or manual `rclm-update`: the version it updated to, or `pip install -U rclm` when the upgrade failed (`rclm/hooks/updater.py`, `rclm/hooks/bootstrap.py`, `rclm/hooks/claude_handler.py`, `rclm/hooks/antigravity_handler.py`)
+- `rclm-update` now reports whether the org allows local overrides after syncing the org hook policy (`rclm/update.py`)
+- Python 3.15 support and CI coverage for Python 3.13, 3.14 and 3.15 (`pyproject.toml`, `.github/workflows/ci.yml`)
+- Native Grok CLI hook capture through `rclm-claude-hooks`, including model, title, and `grok_cli`/`xai` identity (`rclm/hooks/grok_support.py`, `rclm/hooks/claude_handler.py`)
+- `rclm-hooks-install --grok` and `rclm-hooks-uninstall --grok`; a default or Cursor install also registers Grok when `grok`, `agent`, or `cursor-agent` resolves to Grok CLI (`rclm/hooks/installer.py`, `rclm/hooks/uninstaller.py`)
+- Historical Grok session sync via `rclm-sync --grok`, reading transcripts plus session metadata, usage, and sqlite tool results (`rclm/hooks/historical_sync.py`, `README.md`)
+
+### Changed
+
+- The org policy is the only gate for hash dedupe and test filtering; when overrides are disallowed a saved org mode applies even if the member disabled the mechanism locally (`rclm/_config.py`, `rclm/hooks/*_handler.py`, `rclm/compress/runner.py`)
+- `image_downscale` is now an explicit opt-in like the other lossy mechanisms, so the org force toggle no longer enforces it (`rclm/_config.py`)
+- Policy snapshots are schema v3 and record each mechanism's `source` (`rclm/hooks/bootstrap.py`)
+- The daily background update now also starts from session start for every provider that bootstraps, not just primary session end (`rclm/hooks/bootstrap.py`, `rclm/hooks/updater.py`)
+- `requires-python` is now `>=3.10,<3.16`; `uv.lock` regenerated (`pyproject.toml`, `uv.lock`)
+- Default MCP servers now expose the `runtime` tool set; `filter_sessions`, `search_by_filename`, `get_session`, `summarize_session`, `file_brief`, and the analytics tools require `--profile full` or `analytics` (`rclm/mcp_server.py`)
+- Cursor-compat sessions whose id exists under Grok are labeled `grok_cli` with the Grok model and title (`rclm/hooks/cursor_handler.py`)
+- Transcript parsing accepts Grok JSONL that stores `role` instead of `type` (`rclm/hooks/transcript.py`)
+
+### Fixed
+
+- A failed background update is retried after one hour instead of waiting 24 hours; success is recorded separately from the attempt (`rclm/hooks/updater.py`)
+- Grok hook payloads with `/agent-transcripts/` were classified as Cursor and skipped (`rclm/hooks/claude_handler.py`)
+- Concurrent Grok `Stop` and `SessionEnd` could skip upload or cleanup; finalization now takes an exclusive lock (`rclm/hooks/session_store.py`, `rclm/hooks/claude_handler.py`)
+- `SessionEnd` now uploads a captured session when `Stop` never ran, including prompt-only Grok sessions (`rclm/hooks/claude_handler.py`)
+- Claude hook payloads may send `sessionId` as well as `session_id` (`rclm/hooks/claude_handler.py`)
+
+### Security
+
+- Grok DLP and egress checks alias native tool names and restore rewritten file paths onto the keys Grok reads (`rclm/hooks/claude_handler.py`, `rclm/hooks/grok_support.py`)
+- Native Grok install disables Cursor hook scanning so Grok does not also load `~/.cursor/hooks.json`; uninstall restores the previous setting (`rclm/hooks/grok_support.py`, `rclm/hooks/installer.py`, `rclm/hooks/uninstaller.py`)
+
+---
+
 ## [v0.1.40] — 2026-12-24
 
 ### Added

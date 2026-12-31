@@ -37,6 +37,7 @@ from rclm.hooks._analytics import aggregate_mechanism_savings
 from rclm.hooks.capture_metadata import child_session_id, native_metadata
 from rclm.hooks.compress import maybe_compress
 from rclm.hooks.cursor_transcript import _clean_user_text
+from rclm.hooks.grok_support import grok_session_exists, grok_session_model, grok_session_title
 
 logger = logging.getLogger(__name__)
 CURSOR_MODEL_DEFAULT = "cursor-unknown"
@@ -122,6 +123,28 @@ def _transcript_path_from_payload(payload: dict) -> str | None:
     if isinstance(transcript_path, str) and transcript_path:
         return transcript_path
     return None
+
+
+def _grok_or_cursor_identity(
+    session_id: str, model: str, events: list[dict]
+) -> tuple[str, str, str, str | None]:
+    """Label a Cursor-compat session as Grok CLI when Grok stored that session."""
+    if not grok_session_exists(session_id):
+        return model, "cursor", "cursor_hooks", None
+    grok_model = grok_session_model(session_id)
+    if grok_model:
+        model = grok_model
+    elif model == CURSOR_MODEL_DEFAULT:
+        model = "grok-unknown"
+    title = grok_session_title(session_id)
+    if not title:
+        for event in events:
+            prompt = event.get("prompt")
+            prompt_event = event.get("event_type") in {"UserPromptSubmit", "beforeSubmitPrompt"}
+            if prompt_event and isinstance(prompt, str) and prompt.strip():
+                title = prompt.strip()[:200]
+                break
+    return model, "grok_cli", "grok_hooks", title
 
 
 def _payload_model(payload: dict) -> str | None:
@@ -459,7 +482,7 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
         else:
             policy = _config.effective_hook_policy(cfg, provider="cursor")
             compression = _config.compression_config(cfg)
-            if policy.enabled("hash_dedupe") and compression["dedupe"]:
+            if policy.enabled("hash_dedupe"):
                 envelope = tool_result_transform.extract_text_envelope(captured_output)
                 if envelope is not None:
                     try:
@@ -761,6 +784,9 @@ def _handle_stop(session_id: str, payload: dict) -> None:
         # Use data parsed from transcript
         models_used = _annotate_turn_models(transcript_data.messages, events)
         model = transcript_data.model or (models_used[0] if models_used else CURSOR_MODEL_DEFAULT)
+        model, agent_client, adapter_name, title = _grok_or_cursor_identity(
+            session_id, model, events
+        )
         record = HookSessionRecord(
             session_id=session_id,
             cwd=cwd,
@@ -780,9 +806,10 @@ def _handle_stop(session_id: str, payload: dict) -> None:
             else None,
             mechanism_savings=mechanism_savings,
             hook_policy_snapshot=hook_policy_snapshot,
+            title=title,
             **native_metadata(
-                "cursor",
-                adapter_name="cursor_hooks",
+                agent_client,
+                adapter_name=adapter_name,
                 model=model,
                 agent_client_version=payload.get("cursor_version") or payload.get("version"),
                 capabilities={"transcript": True, "tool_calls": True, "file_diffs": True},
@@ -795,6 +822,9 @@ def _handle_stop(session_id: str, payload: dict) -> None:
         messages = _build_messages_from_events(events)
         models_used = _annotate_turn_models(messages, events)
         model = models_used[0] if models_used else CURSOR_MODEL_DEFAULT
+        model, agent_client, adapter_name, title = _grok_or_cursor_identity(
+            session_id, model, events
+        )
         record = HookSessionRecord(
             session_id=session_id,
             cwd=cwd,
@@ -808,9 +838,10 @@ def _handle_stop(session_id: str, payload: dict) -> None:
             file_diffs=event_file_diffs,
             mechanism_savings=mechanism_savings,
             hook_policy_snapshot=hook_policy_snapshot,
+            title=title,
             **native_metadata(
-                "cursor",
-                adapter_name="cursor_hooks",
+                agent_client,
+                adapter_name=adapter_name,
                 model=model,
                 agent_client_version=payload.get("cursor_version") or payload.get("version"),
                 capabilities={"transcript": False, "tool_calls": True, "file_diffs": True},

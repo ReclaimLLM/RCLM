@@ -42,9 +42,11 @@ rclm-sync
 # Or select one source
 rclm-sync --antigravity
 rclm-sync --copilot
+rclm-sync --grok
 ```
 
 Copilot CLI history is read from `~/.copilot/session-state/**/events.jsonl`.
+Grok CLI history is read from `~/.grok/agent-host/projects/*/agent-transcripts/*/*.jsonl`.
 
 Failed uploads—including rejected credentials and server errors—are saved after local redaction in `~/.reclaimllm/failed_uploads/`. Retry them with `rclm-sync --failed`. ReclaimLLM-owned config, session sidecars, sync indexes, and failed-upload files use owner-only permissions. Provider-owned transcript files remain under the provider's control and may contain unredacted content.
 

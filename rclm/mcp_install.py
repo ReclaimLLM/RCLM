@@ -10,6 +10,8 @@ from pathlib import Path
 _SERVER_NAME = "reclaimllm"
 _MCP_TOOL_TIMEOUT_SECONDS = 600
 _MCP_TOOL_TIMEOUT_MILLISECONDS = _MCP_TOOL_TIMEOUT_SECONDS * 1000
+_DEFAULT_MCP_PROFILE = "runtime"
+_VALID_MCP_PROFILES = ("runtime", "full", "analytics")
 
 
 def _resolve_binary() -> str:
@@ -48,27 +50,34 @@ def _write_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def _mcp_json_entry(command: str) -> dict:
+def _mcp_args(profile: str = _DEFAULT_MCP_PROFILE) -> list[str]:
+    if profile not in _VALID_MCP_PROFILES:
+        valid = ", ".join(_VALID_MCP_PROFILES)
+        raise ValueError(f"Invalid MCP profile {profile!r}; expected one of: {valid}")
+    return ["--profile", profile]
+
+
+def _mcp_json_entry(command: str, profile: str = _DEFAULT_MCP_PROFILE) -> dict:
     return {
         "command": command,
-        "args": [],
+        "args": _mcp_args(profile),
         "timeout": _MCP_TOOL_TIMEOUT_MILLISECONDS,
     }
 
 
-def _install_json_mcp(path: Path, command: str) -> None:
+def _install_json_mcp(path: Path, command: str, profile: str = _DEFAULT_MCP_PROFILE) -> None:
     data = _load_json(path)
     servers = data.setdefault("mcpServers", {})
-    servers[_SERVER_NAME] = _mcp_json_entry(command)
+    servers[_SERVER_NAME] = _mcp_json_entry(command, profile=profile)
     _write_json(path, data)
     print(f"rclm MCP server installed into {path}")
 
 
-def _install_vscode_mcp(path: Path, command: str) -> None:
+def _install_vscode_mcp(path: Path, command: str, profile: str = _DEFAULT_MCP_PROFILE) -> None:
     data = _load_json(path)
     key = "servers" if "servers" in data or "mcpServers" not in data else "mcpServers"
     servers = data.setdefault(key, {})
-    servers[_SERVER_NAME] = _mcp_json_entry(command)
+    servers[_SERVER_NAME] = _mcp_json_entry(command, profile=profile)
     _write_json(path, data)
     print(f"rclm MCP server installed into {path}")
 
@@ -77,16 +86,17 @@ def _toml_string(value: str) -> str:
     return json.dumps(value)
 
 
-def _codex_block(command: str) -> str:
+def _codex_block(command: str, profile: str = _DEFAULT_MCP_PROFILE) -> str:
+    args_toml = ", ".join(_toml_string(arg) for arg in _mcp_args(profile))
     return (
         f"[mcp_servers.{_SERVER_NAME}]\n"
         f"command = {_toml_string(command)}\n"
-        "args = []\n"
+        f"args = [{args_toml}]\n"
         f"tool_timeout_sec = {_MCP_TOOL_TIMEOUT_SECONDS}\n"
     )
 
 
-def _install_codex_mcp(path: Path, command: str) -> None:
+def _install_codex_mcp(path: Path, command: str, profile: str = _DEFAULT_MCP_PROFILE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
     lines = existing.splitlines()
@@ -111,13 +121,18 @@ def _install_codex_mcp(path: Path, command: str) -> None:
     text = "\n".join(output).rstrip()
     if text:
         text += "\n\n"
-    text += _codex_block(command)
+    text += _codex_block(command, profile=profile)
     path.write_text(text, encoding="utf-8")
     print(f"rclm MCP server installed into {path}")
 
 
-def install_mcp(use_global: bool = True, providers: list[str] | None = None) -> list[Path]:
+def install_mcp(
+    use_global: bool = True,
+    providers: list[str] | None = None,
+    profile: str = _DEFAULT_MCP_PROFILE,
+) -> list[Path]:
     """Install ReclaimLLM MCP config for the given providers (default: all)."""
+    _mcp_args(profile)
     command = _resolve_binary()
     root = Path.home() if use_global else Path(".")
     if providers is None:
@@ -129,19 +144,19 @@ def install_mcp(use_global: bool = True, providers: list[str] | None = None) -> 
         # Global: ~/.claude.json; local: .claude/mcp.json
         # ~/.claude/settings.json mcpServers key is ignored by Claude Code CLI.
         path = Path.home() / ".claude.json" if use_global else root / ".claude" / "mcp.json"
-        _install_json_mcp(path, command)
+        _install_json_mcp(path, command, profile=profile)
         installed.append(path)
     if "gemini" in providers:
         path = root / ".gemini" / "settings.json"
-        _install_json_mcp(path, command)
+        _install_json_mcp(path, command, profile=profile)
         installed.append(path)
     if "cursor" in providers:
         path = root / ".cursor" / "mcp.json"
-        _install_json_mcp(path, command)
+        _install_json_mcp(path, command, profile=profile)
         installed.append(path)
     if "codex" in providers:
         path = root / ".codex" / "config.toml"
-        _install_codex_mcp(path, command)
+        _install_codex_mcp(path, command, profile=profile)
         installed.append(path)
     if "antigravity" in providers:
         # Global: ~/.gemini/config/mcp_config.json; local: .agents/mcp_config.json
@@ -150,16 +165,16 @@ def install_mcp(use_global: bool = True, providers: list[str] | None = None) -> 
             if use_global
             else root / ".agents" / "mcp_config.json"
         )
-        _install_json_mcp(path, command)
+        _install_json_mcp(path, command, profile=profile)
         installed.append(path)
     if "copilot" in providers or "vscode" in providers:
         # Global: ~/.copilot/mcp-config.json; local: .vscode/mcp.json
         if use_global:
             path = Path.home() / ".copilot" / "mcp-config.json"
-            _install_json_mcp(path, command)
+            _install_json_mcp(path, command, profile=profile)
         else:
             path = root / ".vscode" / "mcp.json"
-            _install_vscode_mcp(path, command)
+            _install_vscode_mcp(path, command, profile=profile)
         installed.append(path)
 
     return installed

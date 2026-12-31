@@ -144,6 +144,7 @@ def _hook_commands_for_event(settings: dict, event: str) -> list[str]:
 @pytest.fixture(autouse=True)
 def _isolate_home(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("rclm.hooks.grok_support.grok_cli_detected", lambda: False)
 
 
 # ---------------------------------------------------------------------------
@@ -671,34 +672,41 @@ def test_with_mcp_installs_local_mcp_configs(tmp_path, monkeypatch):
     claude = _read_settings(tmp_path / ".claude" / "mcp.json")
     assert claude["mcpServers"]["reclaimllm"] == {
         "command": "/bin/rclm-mcp",
-        "args": [],
+        "args": ["--profile", "runtime"],
         "timeout": 600_000,
     }
 
     cursor = _read_settings(tmp_path / ".cursor" / "mcp.json")
     assert cursor["mcpServers"]["reclaimllm"] == {
         "command": "/bin/rclm-mcp",
-        "args": [],
+        "args": ["--profile", "runtime"],
         "timeout": 600_000,
     }
 
     gemini = _read_settings(tmp_path / ".gemini" / "settings.json")
     assert gemini["mcpServers"]["reclaimllm"] == {
         "command": "/bin/rclm-mcp",
-        "args": [],
+        "args": ["--profile", "runtime"],
         "timeout": 600_000,
     }
 
     codex = (tmp_path / ".codex" / "config.toml").read_text()
     assert "[mcp_servers.reclaimllm]" in codex
     assert 'command = "/bin/rclm-mcp"' in codex
-    assert "args = []" in codex
+    assert 'args = ["--profile", "runtime"]' in codex
     assert "tool_timeout_sec = 600" in codex
 
     antigravity = _read_settings(tmp_path / ".agents" / "mcp_config.json")
     assert antigravity["mcpServers"]["reclaimllm"] == {
         "command": "/bin/rclm-mcp",
-        "args": [],
+        "args": ["--profile", "runtime"],
+        "timeout": 600_000,
+    }
+
+    vscode = _read_settings(tmp_path / ".vscode" / "mcp.json")
+    assert vscode["servers"]["reclaimllm"] == {
+        "command": "/bin/rclm-mcp",
+        "args": ["--profile", "runtime"],
         "timeout": 600_000,
     }
 

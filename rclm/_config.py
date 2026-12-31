@@ -23,6 +23,16 @@ DEFAULT_COMPRESSION_CONFIG = {
 }
 
 _POLICY_MODES = frozenset({"off", "observe", "enforce"})
+# Pinned against server/enterprise/hook_policy.py by tests on both sides.
+COMPRESSION_MECHANISMS = (
+    "exec_compaction",
+    "test_filter",
+    "range_cache",
+    "hash_dedupe",
+    "image_downscale",
+    "cross_session_outline",
+    "read_result_cap",
+)
 
 
 @dataclass(frozen=True)
@@ -31,6 +41,7 @@ class EffectiveHookPolicy:
     policy_version: int
     mechanisms: dict[str, dict[str, object]]
     legacy_shadow: bool
+    allow_member_overrides: bool = False
 
     def enabled(self, mechanism: str) -> bool:
         value = self.mechanisms.get(mechanism) or {}
@@ -44,6 +55,7 @@ class EffectiveHookPolicy:
         return {
             "force_compression_enforcement": self.force_compression_enforcement,
             "policy_version": self.policy_version,
+            "allow_member_overrides": self.allow_member_overrides,
             "mechanisms": self.mechanisms,
         }
 
@@ -52,6 +64,19 @@ def _local_outline_mode(cfg: dict) -> str:
     """Local cross-session outline setting: off, observe (default) or enforce."""
     value = cfg.get("cross_session_outline", "observe")
     return value if value in _POLICY_MODES else "observe"
+
+
+def _local_image_mode(cfg: dict) -> str:
+    """Local image downscale: the --image-lifecycle flag maps to enforce, else off."""
+    return "enforce" if cfg.get("image_lifecycle", False) else "off"
+
+
+def member_overrides(cfg: dict) -> dict[str, str]:
+    """Valid per-mechanism member modes from config.json ``compression_overrides``."""
+    raw = cfg.get("compression_overrides")
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if k in COMPRESSION_MECHANISMS and v in _POLICY_MODES}
 
 
 def _local_read_result_cap_mode(cfg: dict) -> str:
@@ -114,6 +139,7 @@ def effective_hook_policy(
     # Lossy mechanisms that must be opted into explicitly: they default to
     # observe and are not switched on by force_compression_enforcement.
     explicit_enforce = {
+        "image_downscale": _local_image_mode(cfg),
         "cross_session_outline": _local_outline_mode(cfg),
         "read_result_cap": _local_read_result_cap_mode(cfg),
     }
@@ -137,27 +163,38 @@ def effective_hook_policy(
         "antigravity": {"read_result_cap"},
         "openclaw": {"read_result_cap"},
     }.get(provider or "", set())
+    # No org policy at all (personal use) behaves like "overrides allowed".
+    overrides_allowed = bool(remote.get("allow_member_overrides", False)) or not remote
+    overrides = member_overrides(cfg) if overrides_allowed else {}
     for name, enabled in local_enabled.items():
         supported = name not in unsupported
         configured_mode = raw_modes.get(name)
         if configured_mode not in _POLICY_MODES:
             configured_mode = None
-        if not enabled or configured_mode == "off":
-            mode = "off"
-        elif not supported:
-            mode = "observe"
-        elif name in explicit_enforce:
-            mode = configured_mode or ("observe" if legacy_shadow else explicit_enforce[name])
-        elif force:
-            mode = "enforce"
-        elif configured_mode:
-            mode = configured_mode
+        member_mode = overrides.get(name)
+        if member_mode:
+            mode, source = member_mode, "member"
+        elif overrides_allowed and not enabled:
+            mode, source = "off", "local"
+        elif configured_mode and remote:
+            mode, source = configured_mode, "org"
         else:
-            mode = "observe" if legacy_shadow else "enforce"
+            source = "local"
+            if not enabled:
+                mode = "off"
+            elif name in explicit_enforce:
+                mode = "observe" if legacy_shadow else explicit_enforce[name]
+            elif force:
+                mode = "enforce"
+            else:
+                mode = "observe" if legacy_shadow else "enforce"
+        if not supported and mode != "off":
+            mode, source = "observe", "provider"
         mechanisms[name] = {
-            "enabled": enabled and configured_mode != "off",
+            "enabled": mode != "off",
             "mode": mode,
             "supported": supported,
+            "source": source,
         }
 
     version = remote.get("policy_version", 0)
@@ -166,6 +203,7 @@ def effective_hook_policy(
         policy_version=version if isinstance(version, int) and version >= 0 else 0,
         mechanisms=mechanisms,
         legacy_shadow=legacy_shadow,
+        allow_member_overrides=overrides_allowed and bool(remote),
     )
 
 

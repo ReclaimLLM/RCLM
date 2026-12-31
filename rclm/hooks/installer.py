@@ -299,6 +299,11 @@ Subsequent installs without --api-key reuse the saved config.""",
         help="Install hooks for Cursor IDE",
     )
     parser.add_argument(
+        "--grok",
+        action="store_true",
+        help="Install native hooks for Grok CLI",
+    )
+    parser.add_argument(
         "--openclaw",
         action="store_true",
         help="Install plugin hooks for OpenClaw",
@@ -958,6 +963,65 @@ def _cursor_hooks_with_failure_mode(hooks: dict, fail_closed: bool) -> dict:
     return result
 
 
+def _install_grok(use_global: bool) -> None:
+    """Register native Grok hooks and stop Grok from loading Cursor hook entries."""
+    from rclm.hooks.grok_support import (
+        disable_cursor_hook_scan,
+        enable_cursor_hook_entries,
+        grok_home,
+        native_hooks_document,
+    )
+
+    hooks_dir = grok_home() / "hooks" if use_global else Path(".grok") / "hooks"
+    path = hooks_dir / "rclm.json"
+    binary = _resolve_binary("rclm-claude-hooks")
+    document = native_hooks_document(binary)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing = _load_json(path)
+        merged = _merge_grok_hooks(existing, document)
+        _write_json(path, merged)
+    except OSError:
+        if use_global:
+            enable_cursor_hook_entries(grok_home() / "config.toml")
+            print(
+                "rclm could not write native Grok hooks; enabled Cursor hook entries instead.",
+                file=sys.stderr,
+            )
+            return
+        raise
+    print(f"rclm hooks installed into {path}")
+    if use_global:
+        disable_cursor_hook_scan(grok_home() / "config.toml")
+        print(f"Grok Cursor hook scan disabled in {grok_home() / 'config.toml'}")
+
+
+def _merge_grok_hooks(existing: dict, document: dict) -> dict:
+    """Replace rclm Grok hook entries and keep any other hooks in the same file."""
+    hooks = existing.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+        existing["hooks"] = hooks
+    for event, entries in document.get("hooks", {}).items():
+        current = hooks.get(event)
+        kept = []
+        if isinstance(current, list):
+            for entry in current:
+                if not isinstance(entry, dict):
+                    kept.append(entry)
+                    continue
+                commands = [
+                    str(hook.get("command", ""))
+                    for hook in entry.get("hooks", [])
+                    if isinstance(hook, dict)
+                ]
+                if commands and all(_is_rclm_command(command) for command in commands):
+                    continue
+                kept.append(entry)
+        hooks[event] = kept + list(entries)
+    return existing
+
+
 def _install_cursor(use_global: bool, *, fail_closed: bool = True) -> None:
     path = Path.home() / ".cursor" / "hooks.json" if use_global else Path(".cursor") / "hooks.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1126,11 +1190,29 @@ def main() -> None:
     # (--openclaw) for both --local and global default installs.
     providers = [
         p
-        for p in ("claude", "gemini", "codex", "cursor", "openclaw", "antigravity", "copilot")
+        for p in (
+            "claude",
+            "gemini",
+            "codex",
+            "cursor",
+            "grok",
+            "openclaw",
+            "antigravity",
+            "copilot",
+        )
         if getattr(args, p) or (p == "copilot" and getattr(args, "vscode", False))
     ]
     if not providers:
         providers = ["claude", "gemini", "codex", "cursor", "antigravity", "copilot"]
+        from rclm.hooks.grok_support import grok_cli_detected
+
+        if grok_cli_detected():
+            providers.append("grok")
+    elif args.cursor and not args.grok:
+        from rclm.hooks.grok_support import grok_cli_detected
+
+        if grok_cli_detected():
+            providers.append("grok")
 
     use_global = not args.local
 
@@ -1272,6 +1354,8 @@ def main() -> None:
                 _install_codex(use_global, statusline_enabled=statusline_enabled)
             elif provider == "cursor":
                 _install_cursor(use_global, fail_closed=cursor_fail_closed)
+            elif provider == "grok":
+                _install_grok(use_global)
             elif provider == "openclaw":
                 _install_openclaw(use_global)
             elif provider == "antigravity":

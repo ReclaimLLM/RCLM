@@ -96,6 +96,10 @@ def _extract(entries: list[dict]) -> TranscriptData:
     for entry in entries:
         entry_type = entry.get("type", "")
         msg = entry.get("message", {})
+        if not entry_type and isinstance(entry.get("role"), str):
+            entry_type = entry["role"]
+            if not isinstance(msg, dict) or not msg:
+                msg = {"role": entry_type, "content": entry.get("content")}
         timestamp = entry.get("timestamp", "")
 
         usage = entry.get("usage") or msg.get("usage") or {}

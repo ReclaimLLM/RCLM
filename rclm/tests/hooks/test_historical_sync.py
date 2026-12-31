@@ -15,6 +15,7 @@ from rclm.hooks.historical_sync import (
     _discover_sessions,
     _iter_antigravity_sessions,
     _iter_cursor_sessions,
+    _iter_grok_sessions,
     _iter_openclaw_sessions,
     _load_synced_index,
     _parse_antigravity_session,
@@ -23,6 +24,7 @@ from rclm.hooks.historical_sync import (
     _parse_copilot_session,
     _parse_cursor_session,
     _parse_gemini_session,
+    _parse_grok_session,
     _parse_openclaw_session,
     _parse_session,
     _save_synced_index,
@@ -1078,6 +1080,134 @@ def test_parse_session_dispatches_openclaw(tmp_path):
 
 def test_default_provider_list_includes_openclaw():
     assert "openclaw" in _HISTORICAL_PROVIDERS
+
+
+def test_default_provider_list_includes_grok():
+    assert "grok" in _HISTORICAL_PROVIDERS
+
+
+def _grok_transcript(home: Path, session_id: str) -> Path:
+    transcript = (
+        home
+        / ".grok"
+        / "agent-host"
+        / "projects"
+        / "demo"
+        / "agent-transcripts"
+        / session_id
+        / f"{session_id}.jsonl"
+    )
+    transcript.parent.mkdir(parents=True)
+    _write_jsonl(
+        transcript,
+        [
+            {"role": "user", "message": {"content": [{"type": "text", "text": "list files"}]}},
+            {
+                "role": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": "Checking."},
+                        {
+                            "type": "tool_use",
+                            "id": "call-1",
+                            "name": "Write",
+                            "input": {"path": "notes.txt", "contents": "hello"},
+                        },
+                    ]
+                },
+            },
+        ],
+    )
+    return transcript
+
+
+def test_iter_grok_sessions_finds_canonical_transcripts(tmp_path, monkeypatch):
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / ".grok"))
+    session_id = "550e8400-e29b-41d4-a716-446655440000"
+    transcript = _grok_transcript(tmp_path, session_id)
+    stray = transcript.parent / "notes.jsonl"
+    stray.write_text("{}\n")
+
+    assert _iter_grok_sessions() == [transcript]
+    assert _discover_sessions(["grok"]) == {"grok": [transcript]}
+
+
+def test_parse_grok_session_reads_metadata_and_tool_results(tmp_path, monkeypatch):
+    import sqlite3
+
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / ".grok"))
+    session_id = "550e8400-e29b-41d4-a716-446655440000"
+    transcript = _grok_transcript(tmp_path, session_id)
+    session_dir = tmp_path / ".grok" / "agent-host" / "sessions" / session_id
+    session_dir.mkdir(parents=True)
+    (session_dir / "grok-session-model").write_text("grok-4.7\n")
+    _write_json(
+        session_dir / "meta.json",
+        {
+            "title": "List files",
+            "createdAtMs": 1_798_661_133_011,
+            "updatedAtMs": 1_798_661_144_205,
+            "workspacePaths": ["/tmp/demo"],
+        },
+    )
+    _write_json(
+        session_dir / "usage.json",
+        {"session": {"inputTokens": 40, "outputTokens": 8, "cachedReadTokens": 12}},
+    )
+    db = session_dir / "session.sqlite"
+    connection = sqlite3.connect(db)
+    connection.execute("create table cursorDiskKV (key text, value blob)")
+    connection.execute(
+        "insert into cursorDiskKV (key, value) values (?, ?)",
+        (
+            "agentKv:blob:tool",
+            json.dumps(
+                {
+                    "role": "tool",
+                    "content": [
+                        {
+                            "type": "tool-result",
+                            "toolCallId": "call-1",
+                            "toolName": "Write",
+                            "result": "wrote notes.txt",
+                        }
+                    ],
+                }
+            ).encode(),
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    record = _parse_grok_session(transcript)
+    assert record is not None
+    assert record.session_id == session_id
+    assert record.model == "grok-4.7"
+    assert record.title == "List files"
+    assert record.cwd == "/tmp/demo"
+    assert record.agent_client == "grok_cli"
+    assert record.model_provider == "xai"
+    assert record.adapter_name == "rclm-grok-historical"
+    assert record.is_sync is True
+    assert record.total_input_tokens == 40
+    assert record.total_output_tokens == 8
+    assert record.cache_read_tokens == 12
+    assert record.tool_calls[0].tool_result == "wrote notes.txt"
+    assert record.file_diffs[0].path == "notes.txt"
+    assert record.file_diffs[0].after == "hello"
+    assert _parse_session("grok", transcript).session_id == session_id
+
+
+def test_parse_grok_session_without_database_keeps_transcript(tmp_path, monkeypatch):
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / ".grok"))
+    session_id = "550e8400-e29b-41d4-a716-446655440001"
+    transcript = _grok_transcript(tmp_path, session_id)
+
+    record = _parse_grok_session(transcript)
+    assert record is not None
+    assert record.model == "grok-unknown"
+    assert record.tool_calls[0].tool_result is None
+    assert "grok_tool_results_missing" in record.capture_warnings
 
 
 # ---------------------------------------------------------------------------

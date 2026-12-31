@@ -53,6 +53,15 @@ from rclm.hooks._analytics import (
 )
 from rclm.hooks.capture_metadata import child_session_id, native_metadata
 from rclm.hooks.compress import maybe_compress
+from rclm.hooks.grok_support import (
+    grok_session_exists,
+    grok_session_model,
+    grok_session_title,
+    grok_tool_alias,
+    is_grok_hook_payload,
+    normalize_grok_tool_input,
+    rewrite_grok_dlp_delta,
+)
 from rclm.hooks.handoff_advisor import thresholds_from_config
 from rclm.hooks.loop_breaker import analyze as analyze_loop
 from rclm.hooks.updater import schedule_session_end_update
@@ -102,13 +111,14 @@ def _handle_session_start(session_id: str, payload: dict) -> None:
     with contextlib.suppress(OSError):
         session_store.prune_stale_sidecars()
 
+    session_store.clear_session_finalized(session_id)
     session_store.append_event(
         session_id,
         {
             "event_type": "SessionStart",
             "cwd": payload.get("cwd", ""),
             "timestamp": payload.get("timestamp", _now()),
-            "model": payload.get("model", "claude-unknown"),
+            "model": _payload_model(session_id, payload),
         },
     )
 
@@ -138,6 +148,9 @@ def _handle_session_start(session_id: str, payload: dict) -> None:
     nudge = bootstrap.signal_nudge_text(bootstrap_data, cfg)
     if nudge:
         context_blocks.append(nudge)
+    update_notice = bootstrap.update_notice_text()
+    if update_notice:
+        context_blocks.append(update_notice)
 
     try:
         brevity_result = brevity.build_session_start_context(cwd, cfg)
@@ -180,7 +193,8 @@ def _handle_session_start(session_id: str, payload: dict) -> None:
                     "hookSpecificOutput": {
                         "hookEventName": "SessionStart",
                         "additionalContext": "\n\n".join(context_blocks),
-                    }
+                    },
+                    **({"systemMessage": update_notice} if update_notice else {}),
                 }
             )
         )
@@ -189,6 +203,11 @@ def _handle_session_start(session_id: str, payload: dict) -> None:
 def _handle_pre_tool_use(session_id: str, payload: dict) -> None:
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {})
+    dlp_tool_name = tool_name
+    dlp_tool_input = tool_input
+    if is_grok_hook_payload(payload):
+        dlp_tool_name = grok_tool_alias(str(tool_name))
+        dlp_tool_input = normalize_grok_tool_input(str(tool_name), tool_input)
     cfg = _config.load()
     captured_tool_input = tool_input
     if _config.dlp_enabled(cfg):
@@ -221,7 +240,7 @@ def _handle_pre_tool_use(session_id: str, payload: dict) -> None:
     cwd = _resolve_cwd(session_id, payload)
 
     if isinstance(tool_input, dict):
-        verdict = egress_guard.check_tool_egress(tool_name, tool_input, cfg=cfg)
+        verdict = egress_guard.check_tool_egress(dlp_tool_name, dlp_tool_input, cfg=cfg)
         if verdict.allowed == 0:
             hook_output.update(
                 {
@@ -239,8 +258,15 @@ def _handle_pre_tool_use(session_id: str, payload: dict) -> None:
             def _track(path: str) -> None:
                 session_store.append_event(session_id, {"event_type": "DLPTempFile", "path": path})
 
-            dlp_delta = dlp.maybe_redact_input(tool_name, effective_input, cwd, track_temp=_track)
+            dlp_delta = dlp.maybe_redact_input(
+                dlp_tool_name,
+                dlp_tool_input if isinstance(dlp_tool_input, dict) else effective_input,
+                cwd,
+                track_temp=_track,
+            )
             if dlp_delta:
+                if is_grok_hook_payload(payload):
+                    dlp_delta = rewrite_grok_dlp_delta(tool_input, dlp_delta)
                 effective_input.update(dlp_delta)
                 changed = True
         except dlp.DLPRedactionError as exc:
@@ -475,6 +501,11 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {})
     tool_response = payload.get("tool_response")
+    dlp_tool_name = tool_name
+    dlp_tool_input = tool_input
+    if is_grok_hook_payload(payload):
+        dlp_tool_name = grok_tool_alias(str(tool_name))
+        dlp_tool_input = normalize_grok_tool_input(str(tool_name), tool_input)
 
     # Captured before this call is recorded, so read-cache compares against
     # prior reads only.
@@ -500,10 +531,13 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
     )
     if _config.dlp_enabled(cfg) and not is_image_result:
         try:
-            redact_all = dlp.input_may_read_env(tool_name, tool_input)
+            redact_all = dlp.input_may_read_env(
+                dlp_tool_name,
+                dlp_tool_input if isinstance(dlp_tool_input, dict) else {},
+            )
             if isinstance(tool_response, str):
                 dlp_replacement = dlp.maybe_redact_output(
-                    tool_name, tool_response, cwd, redact_all=redact_all
+                    dlp_tool_name, tool_response, cwd, redact_all=redact_all
                 )
                 if dlp_replacement is not None:
                     captured_response = dlp_replacement
@@ -514,7 +548,10 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
                     # Keep the structured shape: Claude ignores a string replacement here.
                     dlp_replacement = redacted_value
         except dlp.DLPRedactionError as exc:
-            if dlp.input_may_read_env(tool_name, tool_input):
+            if dlp.input_may_read_env(
+                dlp_tool_name,
+                dlp_tool_input if isinstance(dlp_tool_input, dict) else {},
+            ):
                 dlp_replacement = f"[rclm DLP] Output withheld: {exc}"
                 captured_response = dlp_replacement
             else:
@@ -799,12 +836,7 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
             logger.exception("tool-result compaction failed; passing through tool result")
 
     compression = _config.compression_config(cfg)
-    if (
-        policy.enabled("hash_dedupe")
-        and compression["dedupe"]
-        and not range_claimed
-        and not delta_claimed
-    ):
+    if policy.enabled("hash_dedupe") and not range_claimed and not delta_claimed:
         shadow = policy.shadow_for("hash_dedupe")
         try:
             state = session_store.read_dedupe_state(state_id)
@@ -952,18 +984,30 @@ def _handle_post_tool_use(session_id: str, payload: dict) -> None:
 def _handle_post_tool_use_failure(session_id: str, payload: dict) -> None:
     """Record a failed tool call so the loop-breaker can see consecutive failures."""
     tool_name = payload.get("tool_name", "")
+    tool_input = payload.get("tool_input", {})
     tool_output = payload.get("tool_output")
+    dlp_tool_name = tool_name
+    dlp_tool_input = tool_input
+    if is_grok_hook_payload(payload):
+        dlp_tool_name = grok_tool_alias(str(tool_name))
+        dlp_tool_input = normalize_grok_tool_input(str(tool_name), tool_input)
     if _config.dlp_enabled():
         try:
             redacted = dlp.maybe_redact_value(
                 tool_output,
                 _resolve_cwd(session_id, payload),
-                redact_all=dlp.input_may_read_env(tool_name, payload.get("tool_input", {})),
+                redact_all=dlp.input_may_read_env(
+                    dlp_tool_name,
+                    dlp_tool_input if isinstance(dlp_tool_input, dict) else {},
+                ),
             )
             if redacted is not None:
                 tool_output = redacted
         except dlp.DLPRedactionError as exc:
-            if dlp.input_may_read_env(tool_name, payload.get("tool_input", {})):
+            if dlp.input_may_read_env(
+                dlp_tool_name,
+                dlp_tool_input if isinstance(dlp_tool_input, dict) else {},
+            ):
                 tool_output = f"[rclm DLP] Output withheld: {exc}"
     session_store.append_event(
         session_id,
@@ -1301,6 +1345,28 @@ def _handle_stop(
     client_session_id: str | None = None,
     title: str | None = None,
 ) -> None:
+    with session_store.finalize_lock(session_id):
+        if session_store.session_finalized(session_id):
+            return
+        _handle_stop_locked(
+            session_id,
+            payload,
+            schedule_update=schedule_update,
+            parent_session_id=parent_session_id,
+            client_session_id=client_session_id,
+            title=title,
+        )
+
+
+def _handle_stop_locked(
+    session_id: str,
+    payload: dict,
+    *,
+    schedule_update: bool = False,
+    parent_session_id: str | None = None,
+    client_session_id: str | None = None,
+    title: str | None = None,
+) -> None:
     now = _now()
     events = session_store.read_events(session_id)
 
@@ -1453,7 +1519,7 @@ def _handle_stop(
         ended_at=ended_at,
         duration_s=duration_s,
         transcript_path=transcript_path,
-        model=transcript_data.model or session_start_model or "claude-unknown",
+        model=_session_model(session_id, payload, transcript_data.model, session_start_model),
         messages=messages,
         tool_calls=tool_calls,
         file_diffs=file_diffs,
@@ -1468,12 +1534,12 @@ def _handle_stop(
         dominant_tool=analytics.get("dominant_tool"),
         mechanism_savings=mechanism_savings,
         hook_policy_snapshot=bootstrap.policy_snapshot_from_events(events, "claude"),
-        title=title,
+        title=title or _session_title(session_id, payload, events),
         **native_metadata(
-            "claude_code",
-            adapter_name="claude_code_hooks",
-            model=transcript_data.model or session_start_model or "claude-unknown",
-            provider="anthropic",
+            _agent_client(session_id, payload),
+            adapter_name=_adapter_name(session_id, payload),
+            model=_session_model(session_id, payload, transcript_data.model, session_start_model),
+            provider=("xai" if _agent_client(session_id, payload) == "grok_cli" else "anthropic"),
             agent_client_version=(
                 payload.get("agent_client_version")
                 or payload.get("claude_version")
@@ -1701,6 +1767,11 @@ def _backfill_subagent_transcripts(parent_session_id: str, payload: dict) -> Non
 
 def _handle_session_end(session_id: str, payload: dict) -> None:
     """Backfill subagents, then clean state after upload/quarantine was confirmed."""
+    with session_store.finalize_lock(session_id):
+        _handle_session_end_locked(session_id, payload)
+
+
+def _handle_session_end_locked(session_id: str, payload: dict) -> None:
     try:
         _backfill_subagent_transcripts(session_id, payload)
     except Exception:
@@ -1715,8 +1786,25 @@ def _handle_session_end(session_id: str, payload: dict) -> None:
         (event for event in reversed(events) if event.get("event_type") == "NativeUploadOutcome"),
         None,
     )
+    has_capture = any(
+        event.get("event_type")
+        in {"UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "ToolFailure"}
+        for event in events
+    )
+    if has_capture and not (last_outcome and last_outcome.get("cleanup_safe") is True):
+        _handle_stop_locked(session_id, payload, schedule_update=False)
+        events = session_store.read_events(session_id)
+        last_outcome = next(
+            (
+                event
+                for event in reversed(events)
+                if event.get("event_type") == "NativeUploadOutcome"
+            ),
+            None,
+        )
     if last_outcome and last_outcome.get("cleanup_safe") is True:
         session_store.cleanup(session_id)
+        session_store.mark_session_finalized(session_id)
 
 
 def _handle_subagent_stop(parent_session_id: str, payload: dict) -> None:
@@ -1763,15 +1851,72 @@ _HANDLERS = {
 
 def _is_cursor_payload(payload: dict) -> bool:
     """Return True when Cursor invokes Claude hooks via third-party hook compatibility."""
+    if is_grok_hook_payload(payload):
+        return False
     if payload.get("cursor_version") or "workspace_roots" in payload:
         return True
     for key in ("transcript_path", "agent_transcript_path"):
         path = payload.get(key)
         if isinstance(path, str):
             normalized = path.replace("\\", "/")
-            if "/.cursor/projects/" in normalized or "/agent-transcripts/" in normalized:
+            if "/.cursor/projects/" in normalized:
+                return True
+            if "/agent-transcripts/" in normalized and "/.grok/" not in normalized:
                 return True
     return False
+
+
+def _payload_model(session_id: str, payload: dict) -> str:
+    model = payload.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    if is_grok_hook_payload(payload) or grok_session_exists(session_id):
+        return grok_session_model(session_id) or "grok-unknown"
+    return "claude-unknown"
+
+
+def _session_model(
+    session_id: str,
+    payload: dict,
+    transcript_model: str | None,
+    session_start_model: str | None,
+) -> str:
+    if transcript_model:
+        return transcript_model
+    if session_start_model and session_start_model not in {"claude-unknown", "grok-unknown"}:
+        return session_start_model
+    if is_grok_hook_payload(payload) or grok_session_exists(session_id):
+        return grok_session_model(session_id) or session_start_model or "grok-unknown"
+    return session_start_model or "claude-unknown"
+
+
+def _session_title(session_id: str, payload: dict, events: list[dict]) -> str | None:
+    if not (is_grok_hook_payload(payload) or grok_session_exists(session_id)):
+        return None
+    title = grok_session_title(session_id)
+    if title:
+        return title
+    for event in events:
+        prompt = event.get("prompt")
+        if (
+            event.get("event_type") == "UserPromptSubmit"
+            and isinstance(prompt, str)
+            and prompt.strip()
+        ):
+            return prompt.strip()[:200]
+    return None
+
+
+def _agent_client(session_id: str, payload: dict) -> str:
+    if is_grok_hook_payload(payload) or grok_session_exists(session_id):
+        return "grok_cli"
+    return "claude_code"
+
+
+def _adapter_name(session_id: str, payload: dict) -> str:
+    if is_grok_hook_payload(payload) or grok_session_exists(session_id):
+        return "grok_hooks"
+    return "claude_code_hooks"
 
 
 def main() -> None:
@@ -1798,7 +1943,7 @@ def main() -> None:
     if isinstance(payload, dict) and _is_cursor_payload(payload):
         sys.exit(0)
 
-    session_id = payload.get("session_id", "unknown")
+    session_id = payload.get("session_id") or payload.get("sessionId") or "unknown"
 
     try:
         with hook_health.track("claude", event_name):

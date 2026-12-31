@@ -139,6 +139,10 @@ def _handle_pre_invocation(payload: dict) -> None:
                 if nudge:
                     inject_steps.append({"ephemeralMessage": nudge})
 
+            update_notice = bootstrap.update_notice_text()
+            if update_notice:
+                inject_steps.append({"ephemeralMessage": update_notice})
+
             if cfg.get("brevity", False):
                 with contextlib.suppress(Exception):
                     brevity_result = brevity.build_session_start_context(cwd, cfg)

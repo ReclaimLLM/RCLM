@@ -9,7 +9,7 @@ from rclm.hooks import bootstrap
 def test_sync_org_hook_policy_reuses_bootstrap(monkeypatch, capsys):
     calls: list[tuple[str, bool]] = []
 
-    async def fake_fetch(cwd: str, *, include_context: bool) -> dict:
+    async def fake_fetch(cwd: str, *, include_context: bool, schedule_update: bool = True) -> dict:
         calls.append((cwd, include_context))
         return {"org_hook_policy": {"policy_version": 7}}
 
@@ -18,11 +18,14 @@ def test_sync_org_hook_policy_reuses_bootstrap(monkeypatch, capsys):
     update._sync_org_hook_policy()
 
     assert calls == [("", False)]
-    assert capsys.readouterr().out == "Synced organization hook policy (v7).\n"
+    assert (
+        capsys.readouterr().out
+        == "Synced organization hook policy (v7); local overrides not allowed.\n"
+    )
 
 
 def test_sync_org_hook_policy_failure_does_not_raise(monkeypatch, capsys):
-    async def fail_fetch(_cwd: str, *, include_context: bool) -> dict:
+    async def fail_fetch(_cwd: str, *, include_context: bool, schedule_update: bool = True) -> dict:
         raise RuntimeError("offline")
 
     monkeypatch.setattr(bootstrap, "fetch", fail_fetch)

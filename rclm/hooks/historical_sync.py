@@ -2,7 +2,8 @@
 
 Called during install when the user opts in. Discovers existing session files from
 Claude Code (~/.claude/projects/**/*.jsonl), Gemini CLI (~/.gemini/tmp/**/chats/*.json),
-Codex CLI (~/.codex/sessions/**/*.jsonl), Antigravity
+Codex CLI (~/.codex/sessions/**/*.jsonl), Grok CLI
+(~/.grok/agent-host/projects/*/agent-transcripts/*/*.jsonl), Antigravity
 (~/.gemini/antigravity-cli/brain/**/transcript.jsonl), Copilot CLI
 (~/.copilot/session-state/**/events.jsonl), and OpenClaw
 (~/.openclaw/agents/main/sessions/*.jsonl*), parses them into
@@ -20,9 +21,10 @@ import difflib
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from rclm._models import (
@@ -64,6 +66,7 @@ _HISTORICAL_PROVIDERS = (
     "gemini",
     "codex",
     "cursor",
+    "grok",
     "antigravity",
     "copilot",
     "openclaw",
@@ -182,6 +185,23 @@ def _iter_cursor_sessions() -> list[Path]:
             f = session_dir / f"{session_id}.jsonl"
             if f.is_file():
                 files.append(f)
+    return files
+
+
+def _iter_grok_sessions() -> list[Path]:
+    """Yield canonical Grok CLI transcripts.
+
+    Pattern: ~/.grok/agent-host/projects/[project]/agent-transcripts/[session-id]/[session-id].jsonl
+    """
+    from rclm.hooks.grok_support import grok_home
+
+    base = grok_home() / "agent-host" / "projects"
+    if not base.exists():
+        return []
+    files = []
+    for path in base.glob("*/agent-transcripts/*/*.jsonl"):
+        if path.is_file() and not path.is_symlink() and path.parent.name == path.stem:
+            files.append(path)
     return files
 
 
@@ -832,6 +852,198 @@ def _parse_cursor_session(path: Path) -> HookSessionRecord | None:
     )
 
 
+def _ms_to_iso(value: object) -> str | None:
+    try:
+        millis = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if millis <= 0:
+        return None
+    return datetime.fromtimestamp(millis / 1000, tz=timezone.utc).isoformat()
+
+
+def _grok_meta(session_id: str) -> dict:
+    from rclm.hooks.grok_support import grok_session_dir
+
+    path = grok_session_dir(session_id) / "meta.json"
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _grok_usage(session_id: str) -> tuple[int | None, int | None, int | None, int | None]:
+    from rclm.hooks.grok_support import grok_session_dir
+
+    path = grok_session_dir(session_id) / "usage.json"
+    try:
+        usage = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, None, None, None
+    session = usage.get("session") if isinstance(usage, dict) else None
+    if not isinstance(session, dict):
+        return None, None, None, None
+
+    def _count(key: str) -> int | None:
+        value = session.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return max(0, int(value))
+
+    return (
+        _count("inputTokens"),
+        _count("outputTokens"),
+        _count("cachedReadTokens"),
+        _count("cacheCreationTokens"),
+    )
+
+
+def _grok_tool_results(session_id: str) -> dict[str, str]:
+    """Read tool results from the Grok session database when it is present."""
+    from rclm.hooks.grok_support import grok_session_dir
+
+    db = grok_session_dir(session_id) / "session.sqlite"
+    if not db.is_file():
+        return {}
+    results: dict[str, str] = {}
+    try:
+        connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {}
+    try:
+        rows = connection.execute("select value from cursorDiskKV")
+        for (value,) in rows:
+            raw = value if isinstance(value, (bytes, bytearray)) else str(value).encode()
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict) or payload.get("role") != "tool":
+                continue
+            content = payload.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool-result":
+                    continue
+                call_id = block.get("toolCallId")
+                result = block.get("result")
+                if not isinstance(call_id, str) or not call_id:
+                    continue
+                if isinstance(result, str):
+                    results[call_id] = result
+                elif result is not None:
+                    results[call_id] = json.dumps(result)
+    except sqlite3.Error:
+        return results
+    finally:
+        connection.close()
+    return results
+
+
+def _grok_file_diffs(tool_calls: list[ToolCall]) -> list[FileDiff]:
+    """Build file diffs from Grok Write and StrReplace calls."""
+    normalized: list[ToolCall] = []
+    for call in tool_calls:
+        tool_input = dict(call.tool_input) if isinstance(call.tool_input, dict) else {}
+        tool_name = call.tool_name
+        if tool_name == "Write":
+            tool_input.setdefault("file_path", tool_input.get("path", ""))
+            if "content" not in tool_input and "contents" in tool_input:
+                tool_input["content"] = tool_input["contents"]
+        elif tool_name in {"StrReplace", "Edit"}:
+            tool_name = "Edit"
+            tool_input.setdefault("file_path", tool_input.get("path", ""))
+        normalized.append(
+            ToolCall(
+                tool_use_id=call.tool_use_id,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                tool_result=call.tool_result,
+                timestamp=call.timestamp,
+            )
+        )
+    return _extract_claude_file_diffs(normalized)
+
+
+def _parse_grok_session(path: Path) -> HookSessionRecord | None:
+    """Parse a Grok CLI transcript and its session metadata into a sync record."""
+    from rclm.hooks.grok_support import grok_session_model, grok_session_title
+
+    transcript_data = claude_transcript.parse_transcript(str(path))
+    if not transcript_data.messages and not transcript_data.tool_calls:
+        return None
+
+    session_id = path.stem or _derive_session_id(path)
+    results = _grok_tool_results(session_id)
+    attached = 0
+    for call in transcript_data.tool_calls:
+        if call.tool_result is None and call.tool_use_id in results:
+            call.tool_result = results[call.tool_use_id]
+            attached += 1
+
+    meta = _grok_meta(session_id)
+    started_at = _ms_to_iso(meta.get("createdAtMs"))
+    ended_at = _ms_to_iso(meta.get("updatedAtMs"))
+    if not started_at or not ended_at:
+        fallback = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+        started_at = started_at or fallback
+        ended_at = ended_at or fallback
+
+    cwd = ""
+    workspace_paths = meta.get("workspacePaths")
+    if isinstance(workspace_paths, list):
+        for item in workspace_paths:
+            if isinstance(item, str) and item.strip():
+                cwd = item.strip()
+                break
+
+    input_tokens, output_tokens, cache_read, cache_creation = _grok_usage(session_id)
+    file_diffs = _grok_file_diffs(transcript_data.tool_calls)
+    analytics = compute_session_analytics(transcript_data.tool_calls, file_diffs)
+    model = grok_session_model(session_id) or "grok-unknown"
+    warnings = []
+    if transcript_data.tool_calls and attached == 0:
+        warnings.append("grok_tool_results_missing")
+
+    return HookSessionRecord(
+        session_id=session_id,
+        cwd=cwd,
+        started_at=started_at,
+        ended_at=ended_at,
+        duration_s=_timestamps_to_duration(started_at, ended_at),
+        transcript_path=str(path),
+        model=model,
+        messages=transcript_data.messages,
+        tool_calls=transcript_data.tool_calls,
+        file_diffs=file_diffs,
+        total_input_tokens=input_tokens,
+        total_output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_creation_tokens=cache_creation,
+        usage_source="provider" if input_tokens is not None or output_tokens is not None else None,
+        tool_token_stats=analytics.get("tool_token_stats"),
+        tool_call_count=analytics.get("tool_call_count"),
+        unique_files_modified=analytics.get("unique_files_modified"),
+        dominant_tool=analytics.get("dominant_tool"),
+        title=grok_session_title(session_id),
+        is_sync=True,
+        **native_metadata(
+            "grok_cli",
+            adapter_name="rclm-grok-historical",
+            model=model,
+            provider="xai",
+            capabilities={
+                "transcript": True,
+                "tool_calls": bool(transcript_data.tool_calls),
+                "file_diffs": bool(file_diffs),
+            },
+            warnings=warnings,
+        ),
+    )
+
+
 def _parse_antigravity_session(path: Path) -> HookSessionRecord | None:
     """Parse an Antigravity transcript into a historical session record."""
     transcript_data = antigravity_transcript.parse_transcript(str(path))
@@ -1089,6 +1301,8 @@ def _discover_sessions(providers: list[str]) -> dict[str, list[Path]]:
         result["codex"] = _iter_codex_sessions()
     if "cursor" in providers:
         result["cursor"] = _iter_cursor_sessions()
+    if "grok" in providers:
+        result["grok"] = _iter_grok_sessions()
     if "antigravity" in providers:
         result["antigravity"] = _iter_antigravity_sessions()
     if "copilot" in providers:
@@ -1109,6 +1323,8 @@ def _parse_session(provider: str, path: Path) -> HookSessionRecord | None:
             record = _parse_codex_session(path)
         elif provider == "cursor":
             record = _parse_cursor_session(path)
+        elif provider == "grok":
+            record = _parse_grok_session(path)
         elif provider == "antigravity":
             record = _parse_antigravity_session(path)
         elif provider == "copilot":
@@ -1121,6 +1337,7 @@ def _parse_session(provider: str, path: Path) -> HookSessionRecord | None:
                 "gemini": "gemini_cli",
                 "codex": "codex",
                 "cursor": "cursor",
+                "grok": "grok_cli",
                 "copilot": "copilot",
                 "openclaw": "openclaw",
             }.get(provider)
@@ -1283,6 +1500,7 @@ def sync_main() -> None:
         rclm-sync --gemini --codex   # Gemini + Codex
         rclm-sync --openclaw         # OpenClaw only
         rclm-sync --copilot         # Copilot CLI only
+        rclm-sync --grok             # Grok CLI only
         rclm-sync --yes              # skip confirmation prompt
         rclm-sync --resync           # re-upload everything, ignoring prior sync index
         rclm-sync --failed           # reprocess quarantined failed uploads
@@ -1299,6 +1517,7 @@ def sync_main() -> None:
   %(prog)s --gemini --codex  # Gemini + Codex
   %(prog)s --antigravity     # Antigravity only
   %(prog)s --copilot         # Copilot CLI only
+  %(prog)s --grok            # Grok CLI only
   %(prog)s --openclaw        # OpenClaw only
   %(prog)s --yes             # upload without confirmation prompt
   %(prog)s --resync          # re-upload all sessions, ignoring prior sync index
@@ -1311,6 +1530,7 @@ def sync_main() -> None:
     parser.add_argument("--codex", action="store_true", help="Sync Codex CLI sessions")
     parser.add_argument("--openclaw", action="store_true", help="Sync OpenClaw sessions")
     parser.add_argument("--cursor", action="store_true", help="Sync Cursor sessions")
+    parser.add_argument("--grok", action="store_true", help="Sync Grok CLI sessions")
     parser.add_argument("--antigravity", action="store_true", help="Sync Antigravity sessions")
     parser.add_argument("--copilot", action="store_true", help="Sync Copilot CLI sessions")
     parser.add_argument(

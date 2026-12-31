@@ -17,7 +17,12 @@ import asyncio
 import sys
 
 from rclm import _config
-from rclm.hooks.updater import apply_update, check_for_update, installed_version
+from rclm.hooks.updater import (
+    apply_update,
+    check_for_update,
+    installed_version,
+    record_update_notice,
+)
 
 
 def _sync_redaction_settings() -> None:
@@ -39,12 +44,13 @@ def _sync_org_hook_policy() -> None:
     try:
         from rclm.hooks import bootstrap
 
-        result = asyncio.run(bootstrap.fetch("", include_context=False))
+        result = asyncio.run(bootstrap.fetch("", include_context=False, schedule_update=False))
         policy = result.get("org_hook_policy")
         if isinstance(policy, dict):
             version = policy.get("policy_version")
             suffix = f" (v{version})" if isinstance(version, int) else ""
-            print(f"Synced organization hook policy{suffix}.")
+            allowed = "allowed" if policy.get("allow_member_overrides") else "not allowed"
+            print(f"Synced organization hook policy{suffix}; local overrides {allowed}.")
         elif "org_hook_policy" in result:
             print("No organization hook policy assigned.")
         else:
@@ -126,6 +132,7 @@ def main() -> None:
     success = apply_update(latest)
 
     if not success:
+        record_update_notice("manual", latest)
         print(
             "\nUpgrade failed. Run manually:",
             file=sys.stderr,
@@ -136,6 +143,7 @@ def main() -> None:
         )
         sys.exit(1)
 
+    record_update_notice("updated", latest, previous=current)
     print(f"\n✓ Upgraded to {latest}")
 
     # Re-install hooks so any changed hook commands are written to config files.

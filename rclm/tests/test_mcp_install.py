@@ -30,6 +30,7 @@ def test_codex_install_replaces_existing_reclaimllm_sections(tmp_path):
     assert text.count("[mcp_servers.reclaimllm]") == 1
     assert "[mcp_servers.reclaimllm.env]" not in text
     assert 'command = "/bin/rclm-mcp"' in text
+    assert 'args = ["--profile", "runtime"]' in text
     assert "tool_timeout_sec = 600" in text
     assert "[mcp_servers.supabase]" in text
 
@@ -51,7 +52,7 @@ def test_install_mcp_adds_gemini_settings(tmp_path, monkeypatch):
     assert data["hooks"]["SessionStart"][0]["hooks"][0]["command"] == "keep"
     assert data["mcpServers"]["reclaimllm"] == {
         "command": "/bin/rclm-mcp",
-        "args": [],
+        "args": ["--profile", "runtime"],
         "timeout": 600_000,
     }
 
@@ -67,7 +68,7 @@ def test_install_mcp_adds_antigravity_config(tmp_path, monkeypatch):
     data = mcp_install._load_json(tmp_path / ".agents" / "mcp_config.json")
     assert data["mcpServers"]["reclaimllm"] == {
         "command": "/bin/rclm-mcp",
-        "args": [],
+        "args": ["--profile", "runtime"],
         "timeout": 600_000,
     }
 
@@ -101,7 +102,7 @@ def test_install_mcp_adds_copilot_vscode_config_local(tmp_path, monkeypatch):
     data = mcp_install._load_json(vscode_mcp)
     assert data["servers"]["reclaimllm"] == {
         "command": "/bin/rclm-mcp",
-        "args": [],
+        "args": ["--profile", "runtime"],
         "timeout": 600_000,
     }
 
@@ -119,6 +120,26 @@ def test_install_mcp_adds_copilot_config_global(tmp_path, monkeypatch):
     data = mcp_install._load_json(copilot_mcp)
     assert data["mcpServers"]["reclaimllm"] == {
         "command": "/bin/rclm-mcp",
-        "args": [],
+        "args": ["--profile", "runtime"],
         "timeout": 600_000,
     }
+
+
+def test_install_mcp_defaults_claude_codex_cursor_vscode_to_runtime_profile(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mcp_install, "_resolve_binary", lambda: "/bin/rclm-mcp")
+
+    mcp_install.install_mcp(
+        use_global=False,
+        providers=["claude", "codex", "cursor", "vscode"],
+    )
+
+    claude_data = mcp_install._load_json(tmp_path / ".claude" / "mcp.json")
+    cursor_data = mcp_install._load_json(tmp_path / ".cursor" / "mcp.json")
+    vscode_data = mcp_install._load_json(tmp_path / ".vscode" / "mcp.json")
+    codex_text = (tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8")
+
+    assert claude_data["mcpServers"]["reclaimllm"]["args"] == ["--profile", "runtime"]
+    assert cursor_data["mcpServers"]["reclaimllm"]["args"] == ["--profile", "runtime"]
+    assert vscode_data["servers"]["reclaimllm"]["args"] == ["--profile", "runtime"]
+    assert 'args = ["--profile", "runtime"]' in codex_text

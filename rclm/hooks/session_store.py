@@ -1,16 +1,19 @@
 """Per-session JSONL accumulation in ~/.reclaimllm/sessions/{session_id}.jsonl.
 
-Claude Code runs hooks sequentially per session, so no file locking is needed.
+Claude Code runs hooks sequentially per session. Grok CLI can run Stop and
+SessionEnd together, so finalization takes an exclusive lock.
 """
 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import glob
 import json
 import logging
 import os
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -356,6 +359,44 @@ def cleanup_events(session_id: str) -> None:
     path = _session_path(session_id)
     with contextlib.suppress(FileNotFoundError):
         path.unlink()
+
+
+def _finalize_lock_path(session_id: str) -> Path:
+    return _SESSIONS_DIR / f"{session_id}.finalize.lock"
+
+
+def _finalized_path(session_id: str) -> Path:
+    return _SESSIONS_DIR / f"{session_id}.finalized"
+
+
+@contextlib.contextmanager
+def finalize_lock(session_id: str) -> Iterator[None]:
+    """Serialize Stop upload and SessionEnd cleanup for one session."""
+    _ensure_private_dir(_SESSIONS_DIR)
+    path = _finalize_lock_path(session_id)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def session_finalized(session_id: str) -> bool:
+    return _finalized_path(session_id).is_file()
+
+
+def mark_session_finalized(session_id: str) -> None:
+    _ensure_private_dir(_SESSIONS_DIR)
+    path = _finalized_path(session_id)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd)
+
+
+def clear_session_finalized(session_id: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        _finalized_path(session_id).unlink()
 
 
 def cleanup(session_id: str) -> None:

@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import date
 
 from rclm import _config
-from rclm.hooks.updater import installed_version
+from rclm.hooks.updater import (
+    installed_version,
+    schedule_session_end_update,
+    take_update_notice_text,
+)
 from rclm.mcp_server import ReclaimLLMClient, ReclaimLLMError
 
-POLICY_SNAPSHOT_SCHEMA_VERSION = 2
+POLICY_SNAPSHOT_SCHEMA_VERSION = 3
 
 
-async def fetch(cwd: str, *, include_context: bool) -> dict:
+async def fetch(cwd: str, *, include_context: bool, schedule_update: bool = True) -> dict:
+    if schedule_update:
+        # Runs before the network call so a slow or failing bootstrap cannot skip
+        # it. Throttled and detached; rclm-update passes False so it never spawns itself.
+        with contextlib.suppress(Exception):
+            schedule_session_end_update()
     try:
         result = await ReclaimLLMClient().hook_bootstrap(
             cwd=cwd or None, include_context=include_context
@@ -59,6 +69,11 @@ def signal_nudge_text(result: dict, cfg: dict) -> str | None:
     action = meta.get("fix") or meta.get("admin_action") or "Review this signal in ReclaimLLM."
     _config.patch(last_signal_nudge_date=today, last_signal_nudge_id=signal_id)
     return f"[rclm] Signal: {label}. {action}"
+
+
+def update_notice_text() -> str | None:
+    """One-time message about a background update (shown once, then cleared)."""
+    return take_update_notice_text()
 
 
 def policy_snapshot(provider: str) -> dict:
